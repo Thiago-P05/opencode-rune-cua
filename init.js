@@ -1,10 +1,8 @@
 // Cua halo: an animated halo around the window an agent is driving through cua-driver, so the
 // person watching knows which window is being touched.
 //
-// Ported from opencode-rune-cua, which sat an MCP proxy in front of `cua-driver mcp` and read a
-// copy of the traffic. Rune needs no proxy: the host already hands every tool call to the plugin
-// as a server event, so the window comes from message.part.updated and cua-driver stays configured
-// exactly as it is. The drawing lives in a small Rust sidecar (native/), because the contract
+// Rune exposes tool calls via message.part.updated. The optional mcp/proxy.mjs only
+// optimizes the driver transport. The drawing lives in a small Rust sidecar (native/), because the contract
 // cannot express what the halo needs: per-pixel alpha, a z-order slot directly above its target
 // instead of above every window, and exclusion from screen capture so the agent never sees it.
 //
@@ -77,7 +75,8 @@ module.exports = plugin.defineWindow((ctx) => {
 	let overlay = undefined;
 	let current = undefined;
 	let lastLine = "";
-	const pending = new Map();
+	const recent = new Map();
+	let latest;
 	let announced = "";
 	let warned = false;
 	const system = ctx.GetService("System");
@@ -204,6 +203,8 @@ module.exports = plugin.defineWindow((ctx) => {
 		}
 		const look = paletteOf(settings().palette);
 		const args = [
+			"--feed",
+			dir + "\\feed.txt",
 			"--idle",
 			String(Math.floor(settings().idleSeconds * 1000)),
 			"--color",
@@ -224,12 +225,12 @@ module.exports = plugin.defineWindow((ctx) => {
 			keepStdin: true,
 		});
 		overlay = handle;
+		lastLine = "";
 		lastError = undefined;
 		changed.Fire();
 		handle.Exited.Connect((exit) => {
-			if (overlay === handle) {
-				overlay = undefined;
-			}
+			if (overlay !== handle) return;
+			overlay = undefined;
 			// Whatever took it down, the next activity has to hand the new one its target again.
 			lastLine = "";
 			if (isTable(exit) && exit.error !== undefined && exit.error !== null && exit.error !== false) {
@@ -252,7 +253,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		return handle;
 	}
 
-	function send(line) {
+	function send(line, targetLine = false) {
 		if (disposed || !settings().enabled) {
 			return;
 		}
@@ -261,8 +262,13 @@ module.exports = plugin.defineWindow((ctx) => {
 			return;
 		}
 		try {
-			handle.Write(line + "\n");
-		} catch (e) {}
+			handle.Write((targetLine && line === lastLine ? "A" : line) + "\n");
+			if (targetLine) lastLine = line;
+		} catch (e) {
+			lastError = String(e);
+			stopOverlay();
+			changed.Fire();
+		}
 	}
 
 	function setTarget(target) {
@@ -278,56 +284,64 @@ module.exports = plugin.defineWindow((ctx) => {
 			Targets.clean(target.window),
 		].join("\t");
 		announce(target);
-		if (line === lastLine) {
-			send("A");
-			return;
-		}
-		lastLine = line;
-		send(line);
+		send(line, true);
 	}
 
+	// Retain only call identities. A late result cannot take focus from a newer action.
 	function onToolPart(part) {
-		const state = isTable(part.state) ? part.state : undefined;
-		const id = typeof part.id === "string" ? part.id : "";
-		const status = state ? state.status : undefined;
-
-		// Refine a target that was only an app or a pid, now that the call has its result.
-		if (status === "completed" && id !== "" && pending.get(id) && state) {
-			pending.delete(id);
-			const found = Targets.result(state.metadata) ?? Targets.result(state.content);
-			if (found) {
-				setTarget(found);
+		const state = isTable(part.state) ? part.state : {};
+		if (state.status === "pending") return;
+		const id = part.id || part.callID;
+		let call = id && recent.get(id);
+		if (!call) {
+			const name = part.name || part.tool;
+			if (typeof name !== "string" || state.status === "error") return;
+			const code = Targets.named(name, "execute") && isTable(state.input)
+				? Targets.fromCode(state.input.code) : undefined;
+			const hide = Targets.named(name, "end_session") || Targets.named(name, "kill_app") || (code ? code.hide : false);
+			const tool = Targets.tool(name) ?? (code ? code.tool : undefined);
+			if (!hide && !tool && !name.includes("browser")) return;
+			call = { done: hide };
+			if (id) {
+				if (recent.size >= 256) recent.delete(recent.keys().next().value);
+				recent.set(id, call);
+			}
+			if (hide) {
+				latest = current = undefined;
+				lastLine = announced = currentLabel = "";
+				if (overlay && overlay.Running()) send("H");
+				changed.Fire();
+				return;
+			}
+			if (!tool) {
+				call.done = true;
+				if (current) send("A");
+				return;
+			}
+			latest = call;
+			// Code that builds its window from variables has no literal target; the proxy's feed names it, so
+			// the overlay only has to be running.
+			if (code && code.tool && !code.target) startOverlay();
+			call.target = code ? code.target
+				: tool === "run_steps" ? Targets.fromRunSteps(state.input) : Targets.fromArgs(state.input);
+			if (state.status !== "completed") {
+				if (call.target) setTarget(call.target);
+				else if (current) send("A");
+				return;
 			}
 		}
-
-		const name = part.name;
-		if (typeof name !== "string") {
-			return;
-		}
-
-		if (Targets.named(name, "end_session") || Targets.named(name, "kill_app")) {
-			send("H");
-			return;
-		}
-
-		const tool = Targets.tool(name);
-		if (!tool) {
-			// The embedded browser's own tools still mean the agent is working: keep it awake.
-			if (current && name.includes("browser")) {
-				send("A");
-			}
-			return;
-		}
-
-		const input = state ? state.input : undefined;
-		const target = tool === "run_steps" ? Targets.fromRunSteps(input) : Targets.fromArgs(input);
-		if (target) {
-			if (target.hwnd <= 0) {
-				pending.set(id, true);
-			}
+		if (call.done || latest !== call) return;
+		if (state.status === "error") call.done = true;
+		if (state.status !== "completed") return;
+		call.done = true;
+		const target = call.target;
+		const exact = target && target.hwnd > 0 ? undefined :
+			Targets.result(state.metadata) ?? Targets.result(state.content) ?? Targets.result(state.output);
+		if (exact) {
+			setTarget({ ...target, ...exact, app: target?.app || "", window: target?.window || "",
+				pid: exact.pid || target?.pid || 0 });
+		} else if (target && current !== target) {
 			setTarget(target);
-		} else if (current) {
-			send("A");
 		}
 	}
 
@@ -345,8 +359,58 @@ module.exports = plugin.defineWindow((ctx) => {
 		});
 	}
 
+	// Current Rune runs sessions on v2 events: the tool name arrives in session.tool.input.started, the input in
+	// session.tool.called and the result in session.tool.success, all keyed by the same call id. Fold them back
+	// into the part shape that onToolPart reads, so both generations of event feed the same code.
+	if (typeof member(server, "OnEvent") === "function") {
+		const calls = new Map();
+		const entry = (data) => {
+			const id = isTable(data) && typeof data.id === "string" ? data.id : undefined;
+			if (!id) return undefined;
+			let call = calls.get(id);
+			if (!call) {
+				if (calls.size >= 256) calls.delete(calls.keys().next().value);
+				call = { id: id, name: undefined, input: undefined };
+				calls.set(id, call);
+			}
+			return call;
+		};
+		const feed = (call, status, extra) => {
+			let name = call.name;
+			if (typeof name !== "string" && isTable(call.input) && typeof call.input.code === "string") name = "execute";
+			if (typeof name !== "string") return;
+			onToolPart({ id: call.id, name: name, state: { status: status, input: call.input, ...extra } });
+		};
+		const listen = (type, handler) => {
+			server.OnEvent(type, { server: "*" }).Connect((event) => {
+				if (disposed || !settings().enabled) return;
+				const call = entry(isTable(event) ? event.data : undefined);
+				if (call) handler(call, event.data);
+			});
+		};
+		listen("session.tool.input.started", (call, data) => {
+			if (typeof data.name === "string") call.name = data.name;
+		});
+		listen("session.tool.called", (call, data) => {
+			call.input = data.input;
+			feed(call, "running", {});
+		});
+		listen("session.tool.success", (call, data) => {
+			feed(call, "completed", { output: data.content, metadata: data.metadata });
+			calls.delete(call.id);
+		});
+		listen("session.tool.failed", (call) => {
+			feed(call, "error", {});
+			calls.delete(call.id);
+		});
+	}
+
 	// A colour, timing or motion change restarts the sidecar: its arguments are read at start.
 	prefs.Changed.Connect(() => {
+		if (!settings().enabled) {
+			current = latest = undefined;
+			announced = "";
+		}
 		stopOverlay();
 	});
 	const motionChanged = member(app, "ReducedMotionChanged");
@@ -389,7 +453,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		if (lastError !== undefined) {
 			return t("status.error", { message: lastError });
 		}
-		if (overlay && overlay.Running()) {
+		if (current && overlay && overlay.Running()) {
 			const label = currentLabel !== "" ? currentLabel : t("announce.unknown");
 			return t("status.running", { app: label });
 		}

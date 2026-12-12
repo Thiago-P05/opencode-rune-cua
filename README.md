@@ -20,7 +20,7 @@ in the screenshots the agent takes of its own work.
 - Windows. The overlay is a Win32 layered window.
 - OpenCode (Rune) 1.15 or newer (`App:PluginDataDir`). On 1.13 the plugin loads and its settings
   work; it just never draws.
-- `cua-driver` as an MCP server. The plugin only watches the tool calls it already makes.
+- `cua-driver` as a local MCP server. The bundled fast mode also needs Node.js 22 or later.
 
 ## Install
 
@@ -53,34 +53,46 @@ Other ways in:
 | By hand | `opencode-rune-cua-bundle.zip` into `<data>/plugins/opencode-rune-cua/`, and `opencode-rune-cua-overlay.exe` into `<data>/plugin-data/opencode-rune-cua/`. |
 | `-Data <path>` | Any other data root, such as an isolated build. |
 
-## Install with an agent
+## Fast mode
 
-If a coding agent has PowerShell on this machine, paste this. It is written so the agent verifies
-instead of assuming, and so it stops instead of "fixing" an MCP setup it does not understand.
+Keep one local MCP server named `cua-driver`. For fast mode use the command printed by
+the installer. In a checkout, replace the example path below with the absolute path
+to this plugin. Preserve existing permission settings and any explicit driver path.
 
-```text
-Install the OpenCode (Rune) plugin "Cua halo" from
-https://github.com/anak1n-twelf/opencode-rune-cua on this Windows machine.
+The same proxy lets the halo follow agents that run code. Rune sends such a call as source text, and when the agent
+builds `pid` and `window_id` from variables only the MCP traffic knows the window. The proxy writes it to `feed.txt`
+in the plugin's data folder and the overlay reads it, so the halo appears when the call starts and stays on while a
+long `run_steps` runs. Without the proxy the halo still works for calls that name the window literally. After
+updating the plugin, stop the old proxy process (reactivating the MCP entry does not restart it) so Rune starts the
+new one.
 
-1. Run: irm https://raw.githubusercontent.com/anak1n-twelf/opencode-rune-cua/main/install.ps1 | iex
-2. Require the line "SHA-256 verified", then confirm both paths exist:
-   %APPDATA%\rune-opencode\plugins\opencode-rune-cua\plugin.toml
-   %APPDATA%\rune-opencode\plugin-data\opencode-rune-cua\opencode-rune-cua-overlay.exe
-3. Check that OpenCode (Rune) is 1.15 or newer. On 1.13 stop and tell me: the plugin loads but
-   never draws.
-4. Check that OpenCode has a local MCP server named cua-driver whose command is exactly:
-   cua-driver mcp
-   If it runs a proxy or another command, stop and show me the current config before changing it.
-5. Restart OpenCode (Rune), then Settings -> Extensions -> Plugins -> Cua halo -> Enable.
-6. Read the plugin's Status row and report it verbatim. Only say the halo works if Status says it
-   is drawing around a window after a cua-driver call.
-
-Do not install Rust, do not build from source, and do not copy files by hand unless the installer
-fails. If it fails, show me the exact error.
+```json
+{
+  "type": "local",
+  "command": ["node", "<plugin-folder>/mcp/proxy.mjs", "mcp"],
+  "environment": { "CUA_DRIVER_PERMISSION_MODE": "standard" }
+}
 ```
 
-A shell can do steps 1–4. Steps 5–6 need the app's UI (or computer use); if the agent cannot drive
-the app, it should hand those two back to you instead of guessing.
+Reconnect MCP after changing the command. Enable Cua halo in Rune for visual feedback.
+Only Rune launches the Rust overlay. The proxy has no drawing code. The direct command
+`cua-driver mcp` also works for users who just want the halo.
+
+The proxy requests incremental accessibility trees. Use `since:null` for a fresh tree,
+`include_screenshot:true` for pixels, and `run_steps` with `observe:{}` to check known
+actions in one call. For compatible local drivers it requests adaptive motion
+(180 ms glide, 35 ms click dwell) on the first implicit window call. Named sessions
+can request this preset with an explicit `start_session`. Explicit cursor settings
+and reduced motion take priority.
+
+| Environment variable | Effect |
+| --- | --- |
+| `CUA_DRIVER_PATH` | Override the installed Windows driver executable. |
+| `CUA_TURBO=0` | Forward messages unchanged, including cursor setup. |
+| `CUA_MOTION=0` | Keep the driver's default cursor motion. |
+| `CUA_TOOLS=full` | Preserve the full catalog. |
+| `CUA_SHOT=1` | Preserve screenshot defaults. |
+| `CUA_PROXY_LOG` | Optional file for catalog sizes and cursor setup status. |
 
 ## Settings
 
@@ -89,7 +101,7 @@ the app, it should hand those two back to you instead of guessing.
 | Status | What the halo is doing right now: off, waiting, drawing around *X*, stopped, or why it failed. |
 | cua-driver | Copies `cua-driver mcp`, the command the MCP server needs. |
 | Draw the halo | Turns the drawing off without disabling the plugin. |
-| Show the label | A small tag near the top edge of the halo that says *opencode is using this computer*. On by default. |
+| Show the label | A small tag near the top edge of the halo that says *opencode is using this window*. On by default. |
 | Colour | Iris (violet to cyan), Ember, Mint or Rose. |
 | Fade after | 5, 10, 20, 45 or 90 seconds after the agent's last action. |
 
@@ -102,11 +114,11 @@ There is also a **Toggle the cua halo** command in the palette.
 - **Screen readers**: each new target is announced through `App:Announce` ("Agent is now in …"), so
   the visual signal has a spoken equivalent.
 
-## Why a Luau plugin and a Rust sidecar
+## Why a JavaScript plugin and a Rust sidecar
 
-OpenCode does not load native plugins at runtime: plugins are Luau folders, and Rust is compiled
-into the app. So the part that has to be Rust is the window, and the part that has to be a plugin
-is the Luau half.
+> The Luau-tree rationale is obsolete: the `.luau` tree was removed on 2026-12-08. OpenCode loads native plugins
+> as folders with `init.js`; Rust is compiled into the app. The part that has to be Rust is the window, and the
+> part that has to be a plugin is the JavaScript half.
 
 ![Server events feed the plugin, which drives the sidecar over stdin](docs/architecture.svg)
 
@@ -116,7 +128,7 @@ so the agent never sees the halo in its own screenshots.
 
 The plugin reads each cua-driver call from the server's event stream (`message.part.updated`) and
 takes the target window from its arguments (`window_id`, `pid`, `app`, `window`, including inside
-`run_steps`). No MCP proxy: `cua-driver` stays configured exactly as it is.
+`run_steps`). The optional MCP proxy shares the window tool list in `targets.js`.
 
 ## How it behaves
 
@@ -139,7 +151,7 @@ takes the target window from its arguments (`window_id`, `pid`, `app`, `window`,
 | `--dump <file.bmp>` | Writes the first rendered halo over a dark backdrop, to check the artwork without a screen. It needs a target: send `T <hwnd> <pid> <app> <window>` on stdin and keep it open. |
 | `--color / --color2 / --idle` | Passed by the plugin from its settings. |
 | `--still` | No breathing or pulse: the reduced-motion look. |
-| `--label <text>` or `CUA_HALO_TEXT` | The text of the tag (default `opencode is using this computer`). An empty `CUA_HALO_TEXT` removes it. |
+| `--label <text>` or `CUA_HALO_TEXT` | The text of the tag (default `opencode is using this window`). An empty `CUA_HALO_TEXT` removes it. |
 | `--no-label` | No tag. The plugin passes it when *Show the label* is off. |
 
 The tag is drawn into the same bitmap as the halo, so it is excluded from screen capture too. To
@@ -150,9 +162,10 @@ show it in a demo or a screenshot, start the overlay with `--capture 1` (or `CUA
 | | |
 | --- | --- |
 | `cargo fmt --check`, `cargo clippy -D warnings` | Rust style and lints, inside `native/`. |
-| `stylua --check .` | Luau formatting; the config is in `stylua.toml` (tabs, 120 columns). |
-| `luau tests/parsers.luau` | 25 checks over the target parsers in `targets.luau`; plain Luau CLI, no host needed. |
-| `luau-compile init.luau` | Syntax check without the host. |
+| `node tests/events.js` | Overlay lifecycle and concurrent tool events. |
+| `node --test tests/proxy.test.mjs` | Offline MCP transport tests. |
+| `node tests/parsers.js` | 25 checks over the target parsers in `targets.js`; plain Node, no host needed. |
+| `node --check init.js` | Syntax check without the host. |
 
 Two workflows ship with the source: `checks.yml` runs all of it on every push, and `release.yml`
 builds the overlay and attaches it, its SHA-256, the plugin bundle and a source zip to a `v*` tag.

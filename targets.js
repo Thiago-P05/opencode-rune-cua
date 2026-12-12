@@ -1,6 +1,6 @@
 // Target detection for opencode-rune-cua: everything that turns a tool call into "which window
 // is this about". Pure functions, no host, so they can be tested on their own
-// (tests/parsers.js runs them with plain Node; tests/parsers.luau with the plain Luau CLI).
+// (tests/parsers.js runs them with plain Node).
 
 /** @typedef {{ hwnd: number, pid: number, app: string, window: string }} Target */
 
@@ -174,6 +174,49 @@ function result(node, depth) {
 	return undefined;
 }
 
+// Code mode: current Rune runs MCP tools through one `execute` tool whose `code` calls
+// `tools["cua-driver"].click({ ... })`. Read the calls out of the source: which window tools it
+// runs, whether it ends the session, and the last window named by a literal argument. Arguments
+// built from variables are not visible here; the completed result still names the window.
+const CALL = /\btools(?:\[\s*["'`]([^"'`]+)["'`]\s*\]|\.([A-Za-z_$][\w$-]*))\s*(?:\[\s*["'`]([A-Za-z_]+)["'`]\s*\]|\.([A-Za-z_]+))\s*\(/g;
+
+function fromCode(code) {
+	if (typeof code !== "string" || code.length > 200000) {
+		return undefined;
+	}
+	let found = undefined;
+	let hide = false;
+	CALL.lastIndex = 0;
+	let match;
+	while ((match = CALL.exec(code)) !== null) {
+		const name = match[3] ?? match[4];
+		if (name === "end_session" || name === "kill_app") {
+			hide = true;
+		} else if (WINDOW_TOOLS[name] === true) {
+			found = name;
+			hide = false;
+		}
+	}
+	if (!found && !hide) {
+		return undefined;
+	}
+	let hwnd = 0;
+	let pid = 0;
+	for (const m of code.matchAll(/["']?window_?[iI]d["']?\s*:\s*(\d+)/g)) {
+		hwnd = Number(m[1]);
+	}
+	for (const m of code.matchAll(/["']?pid["']?\s*:\s*(\d+)/g)) {
+		pid = Number(m[1]);
+	}
+	const app = /["']?app["']?\s*:\s*["']([^"'\n]{1,120})["']/.exec(code);
+	const target = hwnd > 0 || pid > 0 || app
+		? { hwnd: hwnd, pid: pid, app: app ? app[1] : "", window: "" }
+		: undefined;
+	return { tool: found, hide: hide, target: target };
+}
+
+// The stdio server receives exact names. Rune events may carry a server prefix.
+M.isWindowTool = (name) => typeof name === "string" && WINDOW_TOOLS[name] === true;
 M.named = named;
 M.tool = tool;
 M.numberish = numberish;
@@ -182,5 +225,6 @@ M.fromArgs = fromArgs;
 M.fromRunSteps = fromRunSteps;
 M.fromText = fromText;
 M.result = result;
+M.fromCode = fromCode;
 
 module.exports = M;

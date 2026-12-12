@@ -51,6 +51,16 @@ check("unrelated tool", Targets.tool("read_file") === undefined);
 check("named with suffix", Targets.named("cua-driver_end_session", "end_session"));
 check("named without an underscore", !Targets.named("end_session2", "end_session"));
 
+// Code mode: tools run through one `execute` tool whose code calls tools["server"].name({...}).
+const code1 = 'const r = await tools["cua-driver"].run_steps({pid:31388, window_id:7736354, steps:[]}); return r;';
+check("code: window tool and literal target", Targets.fromCode(code1).tool === "run_steps" && target(Targets.fromCode(code1).target) === "7736354|31388||");
+check("code: dot access", Targets.fromCode("await tools.cua.click({window_id: 5, pid: 2, x: 1, y: 1})").tool === "click");
+check("code: end_session hides", Targets.fromCode('await tools["cua-driver"].end_session({})').hide === true);
+check("code: a later window tool cancels an earlier hide", Targets.fromCode('await tools.c.end_session({}); await tools.c.click({window_id: 3})').hide === false);
+check("code: non-window tools are ignored", Targets.fromCode('await search({query:"x"}); await tools["cua-driver"].get_guide({topic:"a"})') === undefined);
+check("code: variables give no literal target", Targets.fromCode('await tools.c.click({window_id: id})').target === undefined);
+check("code: not a string", Targets.fromCode(undefined) === undefined);
+
 const text = '{"window": {"window_id": 4242, "pid": 77, "title": "Untitled - Notepad"}}';
 check("window_id in a JSON result", target(Targets.fromText(text)) === "4242|77||");
 check("window_id with an equals sign", target(Targets.fromText("window_id=5 pid=6")) === "5|6||");
