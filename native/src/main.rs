@@ -2,7 +2,7 @@
 //!
 //! Rust port of `opencode-rune-cua/overlay/HaloOverlay.cs` (WinForms + GDI+), with no
 //! runtime dependency and no .NET: a layered window painted straight into a top-down
-//! DIB section. The plugin that owns it lives in `../init.luau`.
+//! DIB section. The plugin that owns it lives in `../init.js`.
 //!
 //! Commands arrive on stdin, one per line, tab separated:
 //!   T <hwnd> <pid> <app> <window>   set the target window (0 / empty when unknown)
@@ -324,7 +324,7 @@ const RADIUS: f32 = 10.0; // corner radius of the window edge
 
 /// The tag drawn near the top edge of the halo unless `--no-label` or an empty `CUA_HALO_TEXT`
 /// turns it off.
-const DEFAULT_LABEL: &str = "opencode is using this computer";
+const DEFAULT_LABEL: &str = "opencode is using this window";
 
 #[derive(Clone, Copy)]
 struct Rgb {
@@ -1413,8 +1413,55 @@ fn create_window() -> Option<ffi::HWND> {
 // ---------------------------------------------------------------------------------------------
 // Main
 
-fn read_commands() -> Receiver<String> {
+/// `--feed <file>`: a second command source. The MCP proxy sees the real `tools/call` arguments,
+/// including the ones an agent builds in code, and appends `T`/`A`/`H` lines here. Only what is
+/// written after the sidecar starts counts, and a shorter file means it was truncated.
+fn tail_feed(tx: mpsc::Sender<String>, path: String) {
+    use std::io::{Read, Seek, SeekFrom};
+    std::thread::spawn(move || {
+        let mut offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut partial = String::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(80));
+            let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
+                continue;
+            };
+            if len < offset {
+                offset = 0;
+                partial.clear();
+            }
+            if len == offset {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
+            }
+            let mut chunk = Vec::new();
+            if file.take(len - offset).read_to_end(&mut chunk).is_err() {
+                continue;
+            }
+            offset += chunk.len() as u64;
+            partial.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(at) = partial.find('\n') {
+                let line: String = partial.drain(..=at).collect();
+                let text = line.trim_start_matches(['\u{feff}', '\u{fffe}']).trim_end();
+                // The feed never quits the sidecar: only its owner may.
+                if !text.is_empty() && text != "Q" && tx.send(text.to_string()).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn read_commands(feed: Option<String>) -> Receiver<String> {
     let (tx, rx) = mpsc::channel::<String>();
+    if let Some(path) = feed {
+        tail_feed(tx.clone(), path);
+    }
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = BufReader::new(stdin.lock());
@@ -1490,7 +1537,8 @@ fn config() -> Config {
 }
 
 fn main() {
-    let commands = read_commands();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let commands = read_commands(arg_value(&args, "--feed"));
     let Some(mut overlay) = Overlay::new(config()) else {
         return;
     };

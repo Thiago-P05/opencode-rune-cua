@@ -28,12 +28,11 @@ jobs:
           (Get-FileHash 'opencode-rune-cua-overlay.exe' -Algorithm SHA256).Hash |
             Set-Content 'opencode-rune-cua-overlay.exe.sha256' -Encoding ascii
 
-          # The plugin as Rune loads it: manifest, both trees (current Rune loads init.js, older Luau builds
-          # init.luau), strings, licence.
+          # Rune plugin and optional Node transport.
           $stage = Join-Path $env:RUNNER_TEMP 'bundle'
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item plugin.toml, init.js, targets.js, init.luau, targets.luau, LICENSE, README.md, CHANGELOG.md -Destination $stage
-          Copy-Item locales -Destination $stage -Recurse
+          Copy-Item plugin.toml, init.js, targets.js, LICENSE, README.md, CHANGELOG.md -Destination $stage
+          Copy-Item locales, mcp -Destination $stage -Recurse
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'opencode-rune-cua-bundle.zip'
 
           # Everything tracked, for reading or building.

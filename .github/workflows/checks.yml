@@ -16,25 +16,17 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Get Luau and StyLua
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Invoke-WebRequest -Uri 'https://github.com/luau-lang/luau/releases/latest/download/luau-windows.zip' -OutFile luau.zip
-          Invoke-WebRequest -Uri 'https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-windows-x86_64.zip' -OutFile stylua.zip
-          Expand-Archive luau.zip -DestinationPath tools
-          Expand-Archive stylua.zip -DestinationPath tools
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
 
-      - name: Format
-        run: .\tools\stylua.exe --check .
-
-      - name: Luau parses and the parsers pass
-        shell: pwsh
+      - name: Plugin and MCP protocol
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          .\tools\luau-compile.exe init.luau | Out-Null
-          .\tools\luau-compile.exe targets.luau | Out-Null
-          .\tools\luau.exe tests\parsers.luau
+          node --check init.js
+          node tests/parsers.js
+          node tests/events.js
+          node --test tests/proxy.test.mjs
 
       - name: Rust
         working-directory: native

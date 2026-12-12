@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0
+
+- **The halo works on current Rune (dev-1437 and later).** Rune now runs MCP tools through one `execute` tool whose
+  input is code such as `tools["cua-driver"].click({ window_id: 7 })`, and sends tool activity as the v2 events
+  `session.tool.input.started`, `session.tool.called` and `session.tool.success` instead of `message.part.updated`.
+  The plugin reads both generations of event, and reads window tools, `end_session` and `kill_app` out of the code.
+- **Targets built from variables are found too.** An agent that runs code builds `pid` and `window_id` from
+  variables, so only the MCP traffic carries the real values. The bundled optional proxy (`mcp/proxy.mjs`, Node 22+)
+  reads the real `tools/call` arguments and results and appends them to `feed.txt` in the plugin's data folder; the
+  overlay tails it (`--feed <file>`, passed by the plugin) and the halo appears when the call starts. While a long
+  `run_steps` is unanswered the proxy sends an activity line every second, so the idle fade does not hide the halo
+  halfway. `CUA_HALO=0` turns the feed off; `CUA_HALO_FEED` moves the file.
+- **The proxy no longer leaves processes behind.** `cua-driver mcp` does not exit when its stdin ends, so every
+  reload of the MCP entry left a proxy and a driver running. The proxy now stops the driver and exits when the client
+  closes stdin.
+- **The label reads "opencode is using this window".** The setting and `--label` / `CUA_HALO_TEXT` / `--no-label`
+  from 0.3.0 are unchanged.
+- The Luau tree is gone: current Rune loads JavaScript only. CI runs `node --check`, the parser and event tests and
+  the proxy tests, then the Rust checks.
+
 ## 0.3.0
 
 - **A label on the halo.** The overlay draws a small tag near the top edge that says "opencode is

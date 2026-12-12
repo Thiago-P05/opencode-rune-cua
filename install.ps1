@@ -104,4 +104,8 @@ Write-Host 'opencode-rune-cua is installed'
 Write-Host "  plugin   $pluginDir"
 Write-Host "  sidecar  $exePath"
 Write-Host ''
+$proxy = Join-Path $pluginDir 'mcp/proxy.mjs'
+if (Test-Path -LiteralPath $proxy) {
+  Write-Host "  optional MCP command: node `"$proxy`" mcp"
+}
 Write-Host 'Next: restart OpenCode (Rune), then Settings -> Extensions -> Plugins -> Cua halo -> Enable.'

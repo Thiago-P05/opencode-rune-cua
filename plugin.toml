@@ -1,7 +1,7 @@
 #:schema ../plugin.schema.json
 id = "opencode-rune-cua"
 name = "Cua halo"
-version = "0.3.0"
+version = "0.4.0"
 # 1.13: App:PluginDataDir (1.15) is probed at runtime and the halo stays off where it is missing.
 contract = "1.13"
 os = ["windows"]
