@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+- **Loads on Rune 1.1.1 under the default-deny capability policy.** `plugin.toml` now declares
+  `capabilities = ["process"]`, needed to start the Rust overlay sidecar with `Process.Spawn`. The rest of
+  the plugin's host surface (server events, preferences, the overlay data folder, reduced motion, the
+  screen-reader announcement and copying the `cua-driver mcp` command) is read-only or UI-only, so no
+  other capability is requested. The optional Node MCP proxy runs as its own user-configured MCP server.
+
 ## 0.4.0
 
 - **The halo works on current Rune (dev-1437 and later).** Rune now runs MCP tools through one `execute` tool whose
