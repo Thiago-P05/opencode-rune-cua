@@ -291,13 +291,22 @@ module.exports = plugin.defineWindow((ctx) => {
 	function onToolPart(part) {
 		const state = isTable(part.state) ? part.state : {};
 		if (state.status === "pending") return;
+		// A few hosts send the input as a JSON string; read it like the table the rest of the code expects.
+		let input = state.input;
+		if (typeof input === "string") {
+			try {
+				input = JSON.parse(input);
+			} catch {
+				input = undefined;
+			}
+		}
 		const id = part.id || part.callID;
 		let call = id && recent.get(id);
 		if (!call) {
 			const name = part.name || part.tool;
 			if (typeof name !== "string" || state.status === "error") return;
-			const code = Targets.named(name, "execute") && isTable(state.input)
-				? Targets.fromCode(state.input.code) : undefined;
+			const code = Targets.named(name, "execute") && isTable(input)
+				? Targets.fromCode(input.code) : undefined;
 			const hide = Targets.named(name, "end_session") || Targets.named(name, "kill_app") || (code ? code.hide : false);
 			const tool = Targets.tool(name) ?? (code ? code.tool : undefined);
 			if (!hide && !tool && !name.includes("browser")) return;
@@ -323,7 +332,7 @@ module.exports = plugin.defineWindow((ctx) => {
 			// the overlay only has to be running.
 			if (code && code.tool && !code.target) startOverlay();
 			call.target = code ? code.target
-				: tool === "run_steps" ? Targets.fromRunSteps(state.input) : Targets.fromArgs(state.input);
+				: tool === "run_steps" ? Targets.fromRunSteps(input) : Targets.fromArgs(input);
 			if (state.status !== "completed") {
 				if (call.target) setTarget(call.target);
 				else if (current) send("A");
@@ -364,14 +373,21 @@ module.exports = plugin.defineWindow((ctx) => {
 	// into the part shape that onToolPart reads, so both generations of event feed the same code.
 	if (typeof member(server, "OnEvent") === "function") {
 		const calls = new Map();
-		const entry = (data) => {
+		// Call ids only mean something inside one session on one server, so the key carries both.
+		const payload = (event) => {
+			const raw = isTable(event) ? event.data : undefined;
+			return isTable(raw) && isTable(raw.data) ? raw.data : raw;
+		};
+		const entry = (event, data) => {
 			const id = isTable(data) && typeof data.id === "string" ? data.id : undefined;
 			if (!id) return undefined;
-			let call = calls.get(id);
+			const key = JSON.stringify([isTable(event) && typeof event.serverId === "string" ? event.serverId : "",
+				typeof data.sessionID === "string" ? data.sessionID : "", id]);
+			let call = calls.get(key);
 			if (!call) {
 				if (calls.size >= 256) calls.delete(calls.keys().next().value);
-				call = { id: id, name: undefined, input: undefined };
-				calls.set(id, call);
+				call = { key: key, id: id, name: undefined, input: undefined };
+				calls.set(key, call);
 			}
 			return call;
 		};
@@ -384,8 +400,9 @@ module.exports = plugin.defineWindow((ctx) => {
 		const listen = (type, handler) => {
 			server.OnEvent(type, { server: "*" }).Connect((event) => {
 				if (disposed || !settings().enabled) return;
-				const call = entry(isTable(event) ? event.data : undefined);
-				if (call) handler(call, event.data);
+				const data = payload(event);
+				const call = entry(event, data);
+				if (call) handler(call, data);
 			});
 		};
 		listen("session.tool.input.started", (call, data) => {
@@ -397,11 +414,11 @@ module.exports = plugin.defineWindow((ctx) => {
 		});
 		listen("session.tool.success", (call, data) => {
 			feed(call, "completed", { output: data.content, metadata: data.metadata });
-			calls.delete(call.id);
+			calls.delete(call.key);
 		});
 		listen("session.tool.failed", (call) => {
 			feed(call, "error", {});
-			calls.delete(call.id);
+			calls.delete(call.key);
 		});
 	}
 

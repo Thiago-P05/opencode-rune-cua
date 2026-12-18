@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2
+
+- **JSON string inputs and per-session call ids on the v2 event stream.** A tool input delivered as a JSON
+  string is parsed like the table shape the rest of the code reads, and a nested event payload is unwrapped.
+  v2 calls are keyed by server, session and call id, so the same call id in another session can no longer
+  inherit the first call's input or result. The v2 `session.tool.*` events themselves were already handled
+  since 0.4.0, which superseded most of pull request #4; thanks to @Thiago-P05 for the report and fixtures.
+
 ## 0.4.1
 
 - **Loads on Rune 1.1.1 under the default-deny capability policy.** `plugin.toml` now declares

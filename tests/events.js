@@ -61,4 +61,29 @@ v2("session.tool.called", { id: "v1", input: { code: 'await tools["cua-driver"].
 v2("session.tool.success", { id: "v1", content: [{ type: "text", text: "ok" }] });
 v2("session.tool.called", { id: "v2", input: { code: 'await tools["cua-driver"].end_session({})' } });
 assert.deepEqual(lines, ["T\t44\t4", "H"]);
+// Legacy parts: an input sent as a JSON string is read like the table shape.
+lines.length = 0;
+running = true;
+emit({ type: "tool", id: "s1", tool: "cua_click", state: { status: "running", input: JSON.stringify({ pid: 3, window_id: 33 }) } });
+assert.deepEqual(lines, ["T\t33\t3"]);
+// v2 events: JSON string input and a nested payload are read too.
+lines.length = 0;
+running = true;
+v2("session.tool.input.started", { id: "v3", name: "execute" });
+v2("session.tool.called", { id: "v3", input: JSON.stringify({ code: 'await tools["cua-driver"].click({pid: 5, window_id: 55})' }) });
+v2("session.tool.success", { id: "v3", content: [{ type: "text", text: "ok" }] });
+assert.deepEqual(lines, ["T\t55\t5"]);
+// v2 events: the same call id in another session is a different call, not a late event of the first.
+lines.length = 0;
+running = true;
+const nested = (type, fields) => handlers[type]({ serverId: "local", data: { sessionID: "outer", id: "outer", data: { sessionID: "s1", id: "v5", ...fields } } });
+nested("session.tool.input.started", { name: "execute" });
+nested("session.tool.called", { input: { code: 'await tools["cua-driver"].click({pid: 7, window_id: 77})' } });
+assert.deepEqual(lines, ["T\t77\t7"]);
+lines.length = 0;
+handlers["session.tool.success"]({ serverId: "local", data: { data: { sessionID: "s2", id: "v5", content: [{ type: "text", text: "window_id=88 pid=8" }] } } });
+assert.deepEqual(lines, []);
+// The first session's result still closes its own call: it already showed that window, so nothing new is drawn.
+handlers["session.tool.success"]({ serverId: "local", data: { data: { sessionID: "s1", id: "v5", content: [{ type: "text", text: "window_id=99 pid=9" }] } } });
+assert.deepEqual(lines, []);
 console.log("Halo event checks passed");
