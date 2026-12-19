@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.7.2 - 2026-12-18
+
+### Changed
+
+- Shown as "Computer use" in Rune's plugin list, with the window-cursor icon everywhere.
+- The composer "+" menu says what a click does: "Stop computer use" while it drives an app, and "Hide" or "Show the computer use halo" otherwise.
+- Clicking the title bar item while it drives an app stops it, like the composer's Stop button.
+
+## 0.7.1
+
+- **Visible name is "Computer use".** The titlebar pill now reads "Computer use: ready",
+  "Computer use: off" or "Computer use: <app>" (Spanish: "Computer use: listo",
+  "Computer use: apagado") and the toggle command is "Toggle Computer use". Ids, command ids,
+  tool names and paths are unchanged.
+- **Two new UI settings.** *Show status in the title bar* (`showTitlebar`, off by default) hides
+  the titlebar pill unless the user turns it on; while the halo is actively driving an app the
+  pill still appears so the user can see it is in use and stop it. *Show the computer use chip in
+  the composer while it runs* (`showComposerChip`, on by default) controls the `composer.toolbar`
+  chip and Stop button. Older stored preferences without these keys take those defaults.
+
+## 0.7.0
+
+- **Rune contract 1.22 and visible controls.** While the halo is active, a chip in the composer
+  toolbar shows the app or window being driven and a **Stop** button that hides the halo and appends
+  the same `STOP\t<unix_ms>` line to `control.txt` that pressing Esc twice writes, so the proxy stops
+  the next tool call. The text collapses to just the icon when the composer is compact. A titlebar
+  pill shows the global halo state and toggles it, the composer's **+** menu gains a toggle item,
+  and the session driving the halo is marked with a `cua` badge while owned. New UI contributions
+  and the plugin data file call are guarded so a host that refuses one keeps the rest working.
+  `plugin.toml` now declares `contract = "1.22"`; `process` remains the only capability.
+
+## 0.6.0
+
+- **Production fixes from the 0.5.0 review.** Call identity is now the composite
+  `[server, session, id]` key on both event generations, so one session's `computer({stop: true})` can no
+  longer be lost behind another session's call with the same id; a freshly (re)started overlay is
+  immediately handed the current target again and a throwing `Process.Spawn` is caught. The sidecar
+  replays the last `T`/`H` of a just-modified feed at startup, the halo hides when the followed call
+  fails or its session ends, and `computer({stop: true})` is judged on every event's input (including
+  a stop with no preceding `input.started`). In code mode the stop test now reads only that call's own
+  balanced arguments, so a later non-stop `computer(...)` cancels an earlier stop; the authorized-window
+  list is parsed with balanced braces and the viewed window wins; `Current view` parsing tolerates
+  case, hex handles and separator variants, never falls back to the authorized list when a view will
+  not parse, and anchors the title to the first window line after the view. The packed generic names
+  (`apps`, `computer`) and the `select`/`launch`/`stop` keys only count for cua's own calls, results
+  prefer structured window ids and never scan image data, the proxy bounds and truncates `feed.txt`,
+  and the overlay scales its glow by the target's DPI, forgets its target when the idle fade hides it,
+  ignores other windows' move events, and keeps a 16 ms minimum between frames.
+- **Skydive-style controls.** Coordinate actions (`click`/`double_click`/`right_click`/`type` with a
+  `point`, `hover`, `drag` and `scroll`) draw an expanding ripple where the agent acts: the proxy
+  converts image pixels to screen pixels from the last view's PNG size and authorized-window bounds
+  and writes `C` lines to the feed, and the overlay paints the ripple as it fades (a fixed ring under
+  reduced motion). Pressing **Esc twice** within a second, while the halo is visible, stops the task:
+  the overlay writes a `STOP` line to `control.txt`, hides, and the proxy answers the next tool call
+  with an error telling the agent to stop instead of forwarding it (stale stops expire after 15 s).
+  Moving the real mouse writes rate-limited `PAUSE` lines, and the proxy then holds each tool call
+  until 1.2 s have passed without movement (at most 20 s) before forwarding it. Both hooks only act
+  while the halo is visible and ignore injected input; `--no-esc-stop` / `CUA_HALO_ESC_STOP=0` disables
+  the Esc hook and `CUA_HALO_YIELD=0` disables the mouse yield.
+
+## 0.5.0
+
+- **Follows cua-driver 0.77's packed live surface.** `cua-driver mcp` 0.77 serves `apps` + `computer`
+  (+ `browser` and `recording`) instead of the old per-action registry. The halo now reads targets from
+  it: `apps({select: pid})` or `apps({launch: "Name"})` picks the app, a `computer` result names its
+  window in its `Current view N · window HWND` line (with the window title shown in the status line) and the
+  `Windows in authorized app: {...}` list, and `computer({stop: true})` clears the halo like
+  `end_session` does a session. Code-mode calls (`tools[...].computer(...)`, `apps({select,launch})`)
+  are parsed too. The legacy per-action tools stay supported, including `cua-driver mcp --legacy-mcp`.
+- **The proxy leaves the packed catalog untouched.** With the four packed tools (already compact, and
+  `computer`'s description carries the call syntax) it skips hiding, description trimming and adaptive
+  cursor setup, and forwards `tools/list` as the driver sent it. The old compaction, incremental tree
+  defaults and adaptive cursor profile apply to the legacy surface only.
+
 ## 0.4.2
 
 - **JSON string inputs and per-session call ids on the v2 event stream.** A tool input delivered as a JSON

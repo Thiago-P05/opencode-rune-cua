@@ -5,7 +5,7 @@ import targets from '../targets.js';
 import { randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream';
 import { spawn } from 'node:child_process';
-import { appendFileSync, createWriteStream, existsSync } from 'node:fs';
+import { appendFileSync, closeSync, createWriteStream, existsSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const driverPath = process.env.CUA_DRIVER_PATH
   || join(process.env.LOCALAPPDATA || '', 'Programs', 'Cua', 'cua-driver', 'bin', 'cua-driver.exe');
@@ -41,7 +41,9 @@ function frames(transform) {
         const line = fragments.length ? fragments.join('') + tail : tail;
         fragments.length = 0;
         let out = line;
-        try { out = transform(line); } catch { log('forwarded unrecognized frame'); }
+        // Awaited so a request transform may wait (PAUSE) without blocking the event loop:
+        // requests queue here in order while responses keep flowing on their own pipeline.
+        try { out = await transform(line); } catch { log('forwarded unrecognized frame'); }
         if (out !== null) yield out + '\n';
       }
       if (start < chunk.length) fragments.push(chunk.slice(start));
@@ -76,6 +78,8 @@ process.stdin.once('close', () => {
 const haloFeed = process.env.CUA_HALO !== '0' && process.platform === 'win32';
 const feedPath = process.env.CUA_HALO_FEED
   || join(process.env.APPDATA || '', 'rune-opencode', 'plugin-data', 'opencode-rune-cua', 'feed.txt');
+// The overlay owns control.txt next to the feed: STOP/PAUSE lines with unix-ms timestamps.
+const controlPath = join(dirname(feedPath), 'control.txt');
 let pendingId; // only the most recent unresolved target can still change the halo
 let lastFeed = '';
 // A long run_steps is one call: no new command reaches the overlay while it runs, so its idle fade would hide the
@@ -83,26 +87,217 @@ let lastFeed = '';
 const inflight = new Set();
 setInterval(() => { if (inflight.size && lastFeed) feed('A'); }, 1000).unref();
 function feed(line) {
-  try { if (existsSync(dirname(feedPath))) appendFileSync(feedPath, line + '\n'); } catch { /* the halo is optional */ }
+  try {
+    if (!existsSync(dirname(feedPath))) return;
+    // Bound the feed: the overlay already tolerates a shorter file (len < offset resets it).
+    try { if (statSync(feedPath).size > 512 * 1024) writeFileSync(feedPath, ''); } catch { /* not there yet */ }
+    appendFileSync(feedPath, line + '\n');
+  } catch { /* the halo is optional */ }
+}
+// Start from an empty feed so a previous run's targets are not replayed as fresh ones.
+if (haloFeed) {
+  try { if (existsSync(dirname(feedPath))) writeFileSync(feedPath, ''); } catch { /* the halo is optional */ }
 }
 function setTarget(target) {
   const line = ['T', target.hwnd || 0, target.pid || 0, targets.clean(target.app), targets.clean(target.window)].join('\t');
   feed(line === lastFeed ? 'A' : line);
   lastFeed = line;
 }
+
+// ------------------------------------------------------------ Skydive controls
+// control.txt, written by the overlay hooks, holds `STOP\t<unix_ms>` (Esc twice) and
+// `PAUSE\t<unix_ms>` (the user moved the real mouse) lines. Read only its tail: the newest
+// lines are the only ones that can still be inside their 15 s / 1.2 s windows.
+function readControl() {
+  const out = { stop: 0, pause: 0 };
+  let fd;
+  try {
+    const size = statSync(controlPath).size;
+    if (!size) return out;
+    fd = openSync(controlPath, 'r');
+    const count = Math.min(size, 64 * 1024);
+    const buffer = Buffer.alloc(count);
+    readSync(fd, buffer, 0, count, size - count);
+    let text = buffer.toString('utf8');
+    if (size > count) text = text.slice(text.indexOf('\n') + 1); // drop the partial first line
+    for (const line of text.split('\n')) {
+      const at = line.indexOf('\t');
+      if (at < 0) continue;
+      const ts = Number(line.slice(at + 1).trim());
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      if (line.startsWith('STOP')) out.stop = ts;
+      else if (line.startsWith('PAUSE')) out.pause = ts;
+    }
+  } catch { /* no control file: nobody asked to stop or pause */ } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* already gone */ } }
+  }
+  return out;
+}
+const escStopOff = process.env.CUA_HALO_ESC_STOP === '0';
+const yieldOff = process.env.CUA_HALO_YIELD === '0';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Decide a tools/call's fate before it is forwarded: 'stop' when a fresh STOP is waiting, or
+// 'go' once no PAUSE is younger than 1200 ms (waiting at most 20 s for the user to settle).
+async function gateToolsCall(msg) {
+  if (!haloFeed || !msg || msg.method !== 'tools/call' || msg.id === undefined) return 'go';
+  const stopped = () => {
+    if (escStopOff) return false;
+    const stop = readControl().stop;
+    return stop > 0 && Date.now() - stop <= 15000;
+  };
+  if (stopped()) return 'stop';
+  if (yieldOff) return 'go';
+  const started = Date.now();
+  while (Date.now() - started < 20000) {
+    if (stopped()) return 'stop';
+    const pause = readControl().pause;
+    if (!pause || Date.now() - pause >= 1200) return 'go';
+    await sleep(50);
+  }
+  return 'go';
+}
+function rejectStopped(id) {
+  pendingId = undefined;
+  lastFeed = '';
+  inflight.delete(id);
+  feed('H');
+  const text = 'The user stopped the task by pressing Esc twice. Stop now, do not retry, and wait for the user.';
+  try {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: id, result: { isError: true, content: [{ type: 'text', text: text }] } }) + '\n');
+  } catch { /* the client is gone */ }
+}
+
+// ------------------------------------------------------------ click marks
+// The last computer view's PNG size and authorized-window bounds turn image coordinates
+// (point/hover/drag/scroll) into screen coordinates for the overlay's click ripple (`C` lines).
+let lastImageSize = null;
+let lastWindowBounds = null;
+const requestTools = new Map();
+function pngSize(data) {
+  try {
+    // Only the first 32 base64 chars (24 bytes) are needed: IHDR carries width/height at 16..23.
+    const head = Buffer.from(data.slice(0, 32), 'base64');
+    if (head.length < 24 || head.toString('ascii', 1, 4) !== 'PNG' || head.toString('ascii', 12, 16) !== 'IHDR') return null;
+    const width = head.readUInt32BE(16);
+    const height = head.readUInt32BE(20);
+    return width > 0 && height > 0 ? { width: width, height: height } : null;
+  } catch { return null; }
+}
+function balancedEnd(text, start) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth = depth + 1;
+    else if (ch === '}') { depth = depth - 1; if (depth === 0) return i + 1; }
+  }
+  return -1;
+}
+function authorizedBounds(text) {
+  const at = text.indexOf('Windows in authorized app:');
+  if (at < 0) return null;
+  const start = text.indexOf('{', at);
+  if (start < 0) return null;
+  const end = balancedEnd(text, start);
+  if (end < 0) return null;
+  let windows;
+  try { windows = JSON.parse(text.slice(start, end)); } catch { return null; }
+  if (!windows || typeof windows !== 'object') return null;
+  // Prefer the window the same result says is being viewed; otherwise the first listed.
+  let preferred = '';
+  const view = /Current view\s+\d+[^\d\n]{0,24}?window\s*(0x)?([0-9a-f]+)/i.exec(text);
+  if (view) {
+    const hwnd = view[1] ? parseInt(view[2], 16) : parseInt(view[2], 10);
+    if (Number.isFinite(hwnd) && Object.prototype.hasOwnProperty.call(windows, String(hwnd))) preferred = String(hwnd);
+  }
+  const keys = preferred ? [preferred].concat(Object.keys(windows).filter((k) => k !== preferred)) : Object.keys(windows);
+  for (const key of keys) {
+    const bounds = windows[key]?.bounds;
+    if (bounds && Number.isFinite(bounds.x) && Number.isFinite(bounds.y) && Number.isFinite(bounds.width) && Number.isFinite(bounds.height) &&
+        bounds.width > 0 && bounds.height > 0) {
+      return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+    }
+  }
+  return null;
+}
+// Remember the geometry of a computer response. A response is only trusted when it answers a
+// computer call, or when it carries both an image and the authorized list (the packed shape).
+function rememberGeometry(msg) {
+  const toolName = requestTools.get(msg.id);
+  let image = null;
+  let bounds = null;
+  const walk = (node, depth) => {
+    if (depth > 6 || !node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const item of node) walk(item, depth + 1); return; }
+    if (node.type === 'image' && typeof node.data === 'string') image = pngSize(node.data) ?? image;
+    if (typeof node.text === 'string' && bounds === null) bounds = authorizedBounds(node.text);
+    for (const value of Object.values(node)) walk(value, depth + 1);
+  };
+  walk(msg.result, 0);
+  if (toolName === 'computer') {
+    if (image) lastImageSize = image;
+    if (bounds) lastWindowBounds = bounds;
+  } else if (!toolName && image && bounds) {
+    lastImageSize = image;
+    lastWindowBounds = bounds;
+  }
+}
+function pointOf(value) {
+  return Array.isArray(value) && value.length >= 2 && Number.isFinite(value[0]) && Number.isFinite(value[1]) ? value : null;
+}
+// Write one `C` feed line per coordinate action, before the call is forwarded to the driver.
+function emitClickMarks(args) {
+  if (!lastImageSize || !lastWindowBounds || !args || typeof args !== 'object' || !Array.isArray(args.actions)) return;
+  const imgW = lastImageSize.width;
+  const imgH = lastImageSize.height;
+  const b = lastWindowBounds;
+  if (!(imgW > 0 && imgH > 0 && b.width > 0 && b.height > 0)) return;
+  const screenX = (x) => Math.round(b.x + x * b.width / imgW);
+  const screenY = (y) => Math.round(b.y + y * b.height / imgH);
+  for (const action of args.actions) {
+    if (!action || typeof action !== 'object') continue;
+    let kind = null;
+    let point = null;
+    if (action.click) { kind = 'click'; point = pointOf(action.click.point); }
+    else if (action.double_click) { kind = 'double'; point = pointOf(action.double_click.point); }
+    else if (action.right_click) { kind = 'right'; point = pointOf(action.right_click.point); }
+    else if (action.type) { kind = 'type'; point = pointOf(action.type.point); }
+    else if (action.hover) { kind = 'hover'; point = pointOf(action.hover); }
+    else if (action.drag) { kind = 'drag'; point = pointOf(action.drag); }
+    else if (action.scroll && Number.isFinite(action.scroll.x) && Number.isFinite(action.scroll.y)) {
+      kind = 'scroll';
+      point = [action.scroll.x, action.scroll.y];
+    }
+    if (kind && point) feed('C\t' + screenX(point[0]) + '\t' + screenY(point[1]) + '\t' + kind);
+  }
+}
+
 function observeRequest(msg) {
   if (msg?.method !== 'tools/call' || msg.id === undefined || typeof msg.params?.name !== 'string') return;
   const name = msg.params.name;
   const args = msg.params.arguments;
-  if (targets.named(name, 'end_session') || targets.named(name, 'kill_app')) {
+  const tool = targets.tool(name);
+  if (requestTools.size >= 256) requestTools.clear();
+  if (tool) requestTools.set(msg.id, tool);
+  // computer({stop:true}) clears the packed surface's selection, like end_session does a session.
+  const stops = targets.named(name, 'computer') && args && typeof args === 'object' && !Array.isArray(args) && args.stop === true;
+  if (targets.named(name, 'end_session') || targets.named(name, 'kill_app') || stops) {
     pendingId = undefined;
     lastFeed = '';
     feed('H');
     return;
   }
-  const tool = targets.tool(name);
   if (!tool) return;
-  const target = tool === 'run_steps' ? targets.fromRunSteps(args) : targets.fromArgs(args);
+  if (tool === 'computer') emitClickMarks(args);
+  const target = tool === 'run_steps' ? targets.fromRunSteps(args) : targets.fromArgs(args, tool);
   if (target) setTarget(target);
   else if (lastFeed) feed('A');
   if (inflight.size >= 64) inflight.clear();
@@ -110,7 +305,11 @@ function observeRequest(msg) {
   pendingId = target && target.hwnd > 0 ? undefined : msg.id;
 }
 function observeResponse(msg) {
-  if (msg && !msg.method) inflight.delete(msg.id);
+  if (msg && !msg.method) {
+    inflight.delete(msg.id);
+    rememberGeometry(msg);
+    requestTools.delete(msg.id);
+  }
   if (pendingId === undefined || msg?.id !== pendingId || msg.method) return;
   pendingId = undefined;
   if (!msg.result || msg.result.isError) return;
@@ -139,9 +338,20 @@ const motion = { style: 'adaptive', timing: 'fixed', glide_duration_ms: 180, dwe
 let supportsMotion = false;
 let implicitStarted = false;
 let internalId;
-function request(line) {
+async function request(line) {
   if (haloFeed && line.includes('"tools/call"')) {
-    try { observeRequest(JSON.parse(line)); } catch { /* not JSON */ }
+    let msg = null;
+    try { msg = JSON.parse(line); } catch { /* not JSON */ }
+    if (msg) {
+      // Skydive gates run before anything is observed or forwarded: a stopped call is
+      // answered here and never reaches the driver; a paused-for user delays forwarding
+      // (and with it the C marks, which observeRequest writes) until they settle.
+      if (await gateToolsCall(msg) === 'stop') {
+        rejectStopped(msg.id);
+        return null;
+      }
+      try { observeRequest(msg); } catch { /* not a call we understand */ }
+    }
   }
   if (!turbo) return line;
   const msg = JSON.parse(line);
@@ -221,6 +431,14 @@ function response(line) {
   supportsMotion = process.env.CUA_MOTION !== '0' && driverArgs.length === 1 && driverArgs[0] === 'mcp' &&
     schema?.style?.enum?.includes('adaptive') && schema?.timing?.enum?.includes('fixed') &&
     !!schema.glide_duration_ms && !!schema.dwell_after_click_ms;
+  // cua-driver 0.77+ packs the desktop MCP surface into four tools: apps, computer, browser and
+  // recording. It is already compact and computer's description carries the call syntax, so leave
+  // the catalog exactly as the driver sent it: no hiding and no description trimming.
+  const packed = msg.result.tools.some(t => t.name === 'apps') && msg.result.tools.some(t => t.name === 'computer');
+  if (packed) {
+    log('tools/list packed surface ' + msg.result.tools.length + ' tools (catalog unchanged)');
+    return line;
+  }
   if (process.env.CUA_TOOLS === 'full') return line;
   msg.result.tools = msg.result.tools.filter(t => !HIDDEN.has(t.name));
   for (const t of msg.result.tools) {

@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
-import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, writeFileSync, unlinkSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -116,4 +116,252 @@ test('the proxy and a driver that ignores EOF both exit when the client closes s
   const started = Date.now();
   await f.close();
   assert.ok(Date.now() - started < 8000);
+});
+
+test('packed cua-driver 0.77 catalog is forwarded untouched', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'halo-packed-'));
+  const file = join(dir, 'mcp');
+  t.after(() => { unlinkSync(file); rmdirSync(dir); });
+  const tools = [
+    { name: 'apps', description: 'List the apps with visible windows ({}), or select one for computer (' + 'x'.repeat(240) + ').', inputSchema: { type: 'object', properties: { select: { type: 'number', description: 'Long description. ' + 'y'.repeat(240) } } } },
+    { name: 'computer', description: 'Live control. Example: {"view":1,"actions":[{"set":{"row":0,"value":"Blue"}},{"click":{"row":2}}]}. ' + 'z'.repeat(240), inputSchema: { type: 'object', properties: { actions: { type: 'array' } } } },
+    { name: 'browser', description: 'Inspect and act on web pages.', inputSchema: { type: 'object' } },
+    { name: 'recording', description: 'Record this session.', inputSchema: { type: 'object' } },
+  ];
+  writeFileSync(file, `const tools = ${JSON.stringify(tools)}; require('node:readline').createInterface({input:process.stdin}).on('line', line => { const {id,method} = JSON.parse(line); console.log(JSON.stringify({id,result: method === 'tools/list' ? {tools} : {}})); });`);
+  const f = fixture(t, { CUA_TURBO: '1' }, dir);
+  f.write('{"id":1,"method":"tools/list"}\n');
+  const reply = JSON.parse(await f.read());
+  assert.deepEqual(reply.result.tools, tools);
+  await f.close();
+});
+
+test('packed surface targets reach the halo feed', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'halo-packed-feed-'));
+  const feedFile = join(dir, 'feed.txt');
+  t.after(() => { try { unlinkSync(feedFile); } catch {} rmdirSync(dir); });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const call = (id, name, args) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+  const reply = (id, content) => f.write(JSON.stringify({ id, result: { content } }) + '\n');
+  call(1, 'apps', { select: 21080 });
+  await f.read();
+  reply(1, [{ type: 'text', text: 'Selected opencode-desktop.exe (pid 21080). Observe it with computer({}).' }]);
+  await f.read();
+  call(2, 'computer', { view: 1, actions: [{ click: { row: 2 } }] });
+  await f.read();
+  reply(2, [{ type: 'text', text: 'Windows in authorized app: {"111":{"title":"Old"}}' }, { type: 'text', text: 'Current view 2 · window 3344852. ok\n- Window "OpenCode Dev"' }]);
+  await f.read();
+  call(3, 'computer', { stop: true });
+  await f.read();
+  await f.close();
+  const lines = (await import('node:fs')).readFileSync(feedFile, 'utf8').trim().split('\n');
+  assert.equal(process.platform === 'win32' ? lines.join('|') : '', process.platform === 'win32'
+    ? 'T\t0\t21080\t\t|A|T\t3344852\t0\t\tOpenCode Dev|H' : '');
+});
+
+test('computer({stop:true}) wins over a late view response', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-stop-late-'));
+  const feedFile = join(dir, 'feed.txt');
+  t.after(() => { try { unlinkSync(feedFile); } catch {} rmdirSync(dir); });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const call = (id, name, args) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+  call(1, 'apps', { select: 21080 });
+  await f.read();
+  call(2, 'computer', { view: 1, actions: [{ click: { row: 2 } }] });
+  await f.read();
+  call(3, 'computer', { stop: true });
+  await f.read();
+  // The stopped session's in-flight view reply arrives afterwards (echoed back by the fixture
+  // driver) and must not put the halo back.
+  f.write(JSON.stringify({ id: 2, result: { content: [{ type: 'text', text: 'Current view 2 · window 3344852. ok\n- Window "Late"' }] } }) + '\n');
+  await f.read();
+  await f.close();
+  const lines = readFileSync(feedFile, 'utf8').trim().split('\n');
+  assert.deepEqual(lines, ['T\t0\t21080\t\t', 'A', 'H']);
+});
+
+test('only the most recent pending call can set the target from its reply', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-pending-'));
+  const feedFile = join(dir, 'feed.txt');
+  t.after(() => { try { unlinkSync(feedFile); } catch {} rmdirSync(dir); });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const call = (id, pid) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name: 'get_window_state', arguments: { pid } } }) + '\n');
+  call(1, 11); await f.read();
+  call(2, 22); await f.read();
+  call(3, 33); await f.read();
+  const reply = (id, text) => f.write(JSON.stringify({ id, result: { content: [{ type: 'text', text }] } }) + '\n');
+  reply(2, '{"window_id": 202, "pid": 22}'); await f.read();
+  reply(1, '{"window_id": 101, "pid": 11}'); await f.read();
+  reply(3, '{"window_id": 303, "pid": 33}'); await f.read();
+  await f.close();
+  const lines = readFileSync(feedFile, 'utf8').split('\n').filter((line) => line !== '' && line !== 'A');
+  assert.deepEqual(lines, ['T\t0\t11\t\t', 'T\t0\t22\t\t', 'T\t0\t33\t\t', 'T\t303\t33\t\t']);
+});
+
+test('packed numeric window, launch, and a bare listing reach the feed correctly', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-packed-args-'));
+  const feedFile = join(dir, 'feed.txt');
+  t.after(() => { try { unlinkSync(feedFile); } catch {} rmdirSync(dir); });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const call = (id, name, args) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+  call(1, 'apps', {}); // a listing names no app: no feed line at all
+  await f.read();
+  call(2, 'computer', { window: 3344852 });
+  await f.read();
+  call(3, 'apps', { launch: 'Notepad' });
+  await f.read();
+  await f.close();
+  const lines = readFileSync(feedFile, 'utf8').split('\n').filter((line) => line !== '' && line !== 'A');
+  assert.deepEqual(lines, ['T\t3344852\t0\t\t', 'T\t0\t0\tNotepad\t']);
+});
+
+test('the feed is truncated at startup and bounded while running', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-feed-size-'));
+  const feedFile = join(dir, 'feed.txt');
+  t.after(() => { try { unlinkSync(feedFile); } catch {} rmdirSync(dir); });
+  writeFileSync(feedFile, 'stale\n'.repeat(20000));
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const call = (id, name, args) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+  call(1, 'apps', { select: 7 });
+  await f.read();
+  assert.deepEqual(readFileSync(feedFile, 'utf8').split('\n').filter((line) => line !== '' && line !== 'A'), ['T\t0\t7\t\t']);
+  appendFileSync(feedFile, 'x'.repeat(600 * 1024) + '\n');
+  call(2, 'apps', { select: 8 });
+  await f.read();
+  await f.close();
+  const content = readFileSync(feedFile, 'utf8');
+  assert.ok(content.length < 1024);
+  assert.deepEqual(content.split('\n').filter((line) => line !== '' && line !== 'A'), ['T\t0\t8\t\t']);
+});
+
+test('a catalog with apps but no computer is not packed, and packed replies repeat untouched', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'halo-legacy-apps-'));
+  const file = join(dir, 'mcp');
+  t.after(() => { unlinkSync(file); rmdirSync(dir); });
+  const long = 'apps description. ' + 'x'.repeat(300);
+  const tools = [
+    { name: 'apps', description: long, inputSchema: { type: 'object', properties: { select: { type: 'number', description: 'Long description. ' + 'y'.repeat(300) } } } },
+    { name: 'start_recording', description: 'hidden one', inputSchema: { type: 'object', properties: {} } },
+  ];
+  writeFileSync(file, `const tools = ${JSON.stringify(tools)}; require('node:readline').createInterface({input:process.stdin}).on('line', line => { const {id,method} = JSON.parse(line); console.log(JSON.stringify({id,result: method === 'tools/list' ? {tools} : {}})); });`);
+  const f = fixture(t, { CUA_TURBO: '1' }, dir);
+  f.write('{"id":1,"method":"tools/list"}\n');
+  const reply = JSON.parse(await f.read());
+  assert.deepEqual(reply.result.tools.map(x => x.name), ['apps']);
+  assert.ok(reply.result.tools[0].inputSchema.properties.select.description.length < 200);
+  await f.close();
+
+  const dir2 = mkdtempSync(join(tmpdir(), 'halo-packed-twice-'));
+  const file2 = join(dir2, 'mcp');
+  t.after(() => { try { unlinkSync(file2); rmdirSync(dir2); } catch {} });
+  const packedTools = [{ name: 'apps', description: long, inputSchema: { type: 'object', properties: {} } }, { name: 'computer', description: long, inputSchema: { type: 'object', properties: {} } }];
+  writeFileSync(file2, `const tools = ${JSON.stringify(packedTools)}; require('node:readline').createInterface({input:process.stdin}).on('line', line => { const {id,method} = JSON.parse(line); console.log(JSON.stringify({id,result: method === 'tools/list' ? {tools} : {}})); });`);
+  const f2 = fixture(t, { CUA_TURBO: '1' }, dir2);
+  f2.write('{"id":1,"method":"tools/list"}\n');
+  assert.deepEqual(JSON.parse(await f2.read()).result.tools, packedTools);
+  f2.write('{"id":2,"method":"tools/list"}\n');
+  assert.deepEqual(JSON.parse(await f2.read()).result.tools, packedTools);
+  await f2.close();
+});
+
+test('click marks convert image points to screen points from the last view', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-click-'));
+  const feedFile = join(dir, 'feed.txt');
+  const file = join(dir, 'mcp');
+  t.after(() => { try { unlinkSync(file); unlinkSync(feedFile); } catch {} rmdirSync(dir); });
+  // A fake driver: the first computer reply carries a 1000x500 PNG (IHDR only) and the
+  // authorized window bounds; later calls just succeed.
+  writeFileSync(file, `
+    const png = Buffer.alloc(33);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+    png.write('IHDR', 12, 'ascii');
+    png.writeUInt32BE(1000, 16);
+    png.writeUInt32BE(500, 20);
+    const view = { content: [
+      { type: 'text', text: 'Windows in authorized app: {"111":{"bounds":{"x":100,"y":50,"width":800,"height":400},"title":"App"}}' },
+      { type: 'image', mimeType: 'image/png', data: png.toString('base64') },
+      { type: 'text', text: 'Current view 1 · window 111. ok\\n- Window "App"' },
+    ] };
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      const { id, params } = JSON.parse(line);
+      console.log(JSON.stringify({ id, result: params?.arguments?.view === 1 && id === 1 ? view : { content: [{ type: 'text', text: 'ok' }] } }));
+    });
+  `);
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' }, dir);
+  const call = (id, args) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name: 'computer', arguments: args } }) + '\n');
+  call(1, { view: 1 });
+  await f.read();
+  call(2, { view: 1, actions: [
+    { click: { point: [500, 250] } },
+    { hover: [250, 125] },
+    { drag: [0, 0, 100, 50] },
+    { scroll: { x: 500, y: 250, direction: 'down', amount: 3 } },
+    { double_click: { point: [125, 62] } },
+    { right_click: { point: [125, 62] } },
+    { type: { point: [250, 250], value: 'hi' } },
+    { click: { row: 4 } },
+  ] });
+  await f.read();
+  await f.close();
+  const marks = readFileSync(feedFile, 'utf8').split('\n').filter((line) => line !== '' && line !== 'A').filter((line) => line.startsWith('C\t'));
+  assert.deepEqual(marks, [
+    'C\t500\t250\tclick',
+    'C\t300\t150\thover',
+    'C\t100\t50\tdrag',
+    'C\t500\t250\tscroll',
+    'C\t200\t100\tdouble',
+    'C\t200\t100\tright',
+    'C\t300\t250\ttype',
+  ]);
+});
+
+test('a fresh STOP is answered here and never forwarded; an old STOP expires', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-stop-'));
+  const feedFile = join(dir, 'feed.txt');
+  const controlFile = join(dir, 'control.txt');
+  t.after(() => { try { unlinkSync(feedFile); unlinkSync(controlFile); } catch {} rmdirSync(dir); });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const call = (id) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name: 'computer', arguments: { view: 1 } } }) + '\n');
+  writeFileSync(controlFile, 'STOP\t' + Date.now() + '\n');
+  call(7);
+  const stopped = JSON.parse(await f.read());
+  assert.equal(stopped.id, 7);
+  assert.equal(stopped.result.isError, true);
+  assert.equal(stopped.result.content[0].text, 'The user stopped the task by pressing Esc twice. Stop now, do not retry, and wait for the user.');
+  writeFileSync(controlFile, 'STOP\t' + (Date.now() - 16000) + '\n');
+  call(8);
+  const forwarded = JSON.parse(await f.read());
+  assert.equal(forwarded.method, 'tools/call'); // the echo fixture handed the call back: it was forwarded
+  await f.close();
+  const lines = readFileSync(feedFile, 'utf8').split('\n').filter((line) => line !== '' && line !== 'A').filter(Boolean);
+  assert.ok(lines.includes('H'));
+});
+
+test('a fresh PAUSE delays forwarding until the user settles; an old one does not', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-pause-'));
+  const feedFile = join(dir, 'feed.txt');
+  const controlFile = join(dir, 'control.txt');
+  t.after(() => { try { unlinkSync(feedFile); unlinkSync(controlFile); } catch {} rmdirSync(dir); });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const call = (id) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name: 'computer', arguments: { view: 1 } } }) + '\n');
+  writeFileSync(controlFile, 'PAUSE\t' + (Date.now() - 5000) + '\n');
+  let started = Date.now();
+  call(1);
+  await f.read();
+  assert.ok(Date.now() - started < 1000, 'an old PAUSE must not delay');
+  appendFileSync(controlFile, 'PAUSE\t' + Date.now() + '\n');
+  started = Date.now();
+  call(2);
+  const reply = JSON.parse(await f.read());
+  const waited = Date.now() - started;
+  assert.equal(reply.id, 2); // eventually forwarded, not dropped
+  assert.ok(waited >= 1100 && waited < 5000, 'waited ' + waited + 'ms for the PAUSE to age out');
+  await f.close();
 });

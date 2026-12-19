@@ -18,9 +18,10 @@ in the screenshots the agent takes of its own work.
 ## Requirements
 
 - Windows. The overlay is a Win32 layered window.
-- OpenCode (Rune) 1.15 or newer (`App:PluginDataDir`). On 1.13 the plugin loads and its settings
-  work; it just never draws.
-- `cua-driver` as a local MCP server. The bundled fast mode also needs Node.js 22 or later.
+- OpenCode (Rune) 1.22 or newer (`plugin.toml` declares contract 1.22).
+- `cua-driver` as a local MCP server; 0.77 or newer is recommended because its packed `apps` + `computer`
+  live surface is what the halo follows best. Older drivers and `cua-driver mcp --legacy-mcp` keep
+  working. The bundled fast mode also needs Node.js 22 or later.
 
 ## Install
 
@@ -78,12 +79,18 @@ Reconnect MCP after changing the command. Enable Cua halo in Rune for visual fee
 Only Rune launches the Rust overlay. The proxy has no drawing code. The direct command
 `cua-driver mcp` also works for users who just want the halo.
 
-The proxy requests incremental accessibility trees. Use `since:null` for a fresh tree,
-`include_screenshot:true` for pixels, and `run_steps` with `observe:{}` to check known
-actions in one call. For compatible local drivers it requests adaptive motion
-(180 ms glide, 35 ms click dwell) on the first implicit window call. Named sessions
-can request this preset with an explicit `start_session`. Explicit cursor settings
-and reduced motion take priority.
+With cua-driver 0.77+ the proxy forwards the packed four-tool catalog (`apps`, `computer`, `browser`,
+`recording`) exactly as the driver sends it: no hiding and no description trimming. It reads targets
+from that surface too: `apps({select: pid})` / `apps({launch: "Name"})` name the app, a `computer`
+result names its window through its `Current view N · window HWND` line and window title, and
+`computer({stop: true})` clears the halo. Legacy drivers and `cua-driver mcp --legacy-mcp` keep the
+per-action tools, catalog trimming and adaptive cursor setup.
+
+On the legacy surface the proxy requests incremental accessibility trees. Use `since:null` for a fresh
+tree, `include_screenshot:true` for pixels, and `run_steps` with `observe:{}` to check known actions in
+one call. For compatible local drivers it requests adaptive motion (180 ms glide, 35 ms click dwell) on
+the first implicit window call. Named sessions can request this preset with an explicit `start_session`.
+Explicit cursor settings and reduced motion take priority.
 
 | Environment variable | Effect |
 | --- | --- |
@@ -102,10 +109,19 @@ and reduced motion take priority.
 | cua-driver | Copies `cua-driver mcp`, the command the MCP server needs. |
 | Draw the halo | Turns the drawing off without disabling the plugin. |
 | Show the label | A small tag near the top edge of the halo that says *opencode is using this window*. On by default. |
+| Show status in the title bar | Shows the **Computer use** status pill in the title bar. Off by default; while computer use is actively driving an app the pill still appears so you can stop it. |
+| Show the computer use chip in the composer while it runs | Shows the composer toolbar chip and **Stop** button while computer use is active. On by default. |
 | Colour | Iris (violet to cyan), Ember, Mint or Rose. |
 | Fade after | 5, 10, 20, 45 or 90 seconds after the agent's last action. |
 
-There is also a **Toggle the cua halo** command in the palette.
+There is also a **Toggle Computer use** command in the palette and a toggle item in the composer's
+**+** menu. While the halo is active, a chip in the composer toolbar reads *Using X* (or shows just
+the icon when the composer is compact) beside a **Stop** button; a pill at the end of the titlebar
+shows the computer use state ("Computer use: ready", "Computer use: off" or "Computer use: X") in
+every layout and toggles it on click. The session driving the halo is marked with a `cua` badge.
+
+**Stop** behaves like pressing Esc twice: it hides the halo and appends a `STOP` line (unix
+milliseconds) to `control.txt` next to `feed.txt`, so the proxy rejects the next tool call.
 
 ## Accessibility
 
@@ -137,10 +153,36 @@ takes the target window from its arguments (`window_id`, `pid`, `app`, `window`,
 - It only ever marks a window the agent *named*. A listing (such as `list_windows`) never moves it.
 - It stays directly above that window in z-order, so anything covering the target covers the halo.
   What you see is what the agent can reach.
-- It hides when the agent says `end_session` or `kill_app`, when the window is minimised, cloaked or
-  closed, and after the idle timeout.
+- It hides when the agent says `end_session` or `kill_app`, when the followed call fails or its
+  session ends, when the window is minimised, cloaked or closed, and after the idle timeout (which
+  also forgets the target).
 - It follows window moves from `SetWinEventHook` events rather than a fixed frame rate, and idles at
   a slow poll when there is nothing to draw.
+
+## Skydive-style controls
+
+Three touches of feedback, in the spirit of showing — not just saying — where the agent's hands are:
+
+- **Click marks.** When a `computer` call acts at image coordinates (`click`/`double_click`/
+  `right_click`/`type` with a `point`, plus `hover`, `drag` and `scroll`), the proxy converts the
+  point from the last view's image pixels to screen pixels (using that view's PNG size and the
+  authorized window's bounds) and writes a `C` line to the feed before forwarding the call. The
+  overlay draws an expanding ring there that fades over about 600 ms — a fixed ring for 400 ms when
+  reduced motion is on. The ring is painted into the halo's own bitmap, so it is excluded from the
+  agent's captures like the halo itself. A `drag` marks its starting point.
+- **Esc twice means stop.** While the halo is visible, two real Esc presses within a second write a
+  `STOP` line (unix milliseconds) to `control.txt` next to `feed.txt` and hide the halo. The
+  composer toolbar's **Stop** button writes the same line. The proxy then answers the next tool
+  call itself, without forwarding it, with an error telling the agent to stop now and not retry; a
+  `STOP` older than 15 s no longer rejects anything.
+- **The user wins.** While the halo is visible, moving the real mouse writes rate-limited `PAUSE`
+  lines (at most one every 250 ms) to the same file. Before forwarding a tool call, the proxy waits
+  until 1.2 s have passed without a new `PAUSE` (20 s at most) and then forwards as usual, so taking
+  the mouse back pauses the agent instead of fighting it.
+
+Both hooks live in the overlay, ignore injected (synthetic) input, and only act while the halo is
+visible. Turn them off with `--no-esc-stop` or `CUA_HALO_ESC_STOP=0` (Esc) and `CUA_HALO_YIELD=0`
+(mouse yield, in both the overlay hook and the proxy wait).
 
 ## Debugging
 
@@ -153,6 +195,8 @@ takes the target window from its arguments (`window_id`, `pid`, `app`, `window`,
 | `--still` | No breathing or pulse: the reduced-motion look. |
 | `--label <text>` or `CUA_HALO_TEXT` | The text of the tag (default `opencode is using this window`). An empty `CUA_HALO_TEXT` removes it. |
 | `--no-label` | No tag. The plugin passes it when *Show the label* is off. |
+| `--no-esc-stop` or `CUA_HALO_ESC_STOP=0` | Turns off the Esc-twice hook (the proxy also ignores `STOP` lines when this is set for its process). |
+| `CUA_HALO_YIELD=0` | Turns off the mouse-move yield in both the overlay hook and the proxy wait. |
 
 The tag is drawn into the same bitmap as the halo, so it is excluded from screen capture too. To
 show it in a demo or a screenshot, start the overlay with `--capture 1` (or `CUA_HALO_CAPTURE=1`).
@@ -164,7 +208,8 @@ show it in a demo or a screenshot, start the overlay with `--capture 1` (or `CUA
 | `cargo fmt --check`, `cargo clippy -D warnings` | Rust style and lints, inside `native/`. |
 | `node tests/events.js` | Overlay lifecycle and concurrent tool events. |
 | `node --test tests/proxy.test.mjs` | Offline MCP transport tests. |
-| `node tests/parsers.js` | 25 checks over the target parsers in `targets.js`; plain Node, no host needed. |
+| `node tests/parsers.js` | Checks over the target parsers in `targets.js`; plain Node, no host needed. |
+| `cargo test` | Pure Rust helpers (feed tailing, target parsing, visibility transitions, ripple and hook timing), inside `native/`; no window needed. |
 | `node --check init.js` | Syntax check without the host. |
 
 Two workflows ship with the source: `checks.yml` runs all of it on every push, and `release.yml`

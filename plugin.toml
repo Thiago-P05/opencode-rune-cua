@@ -1,12 +1,13 @@
 #:schema ../plugin.schema.json
 id = "opencode-rune-cua"
-name = "Cua halo"
-version = "0.4.2"
-# 1.13: App:PluginDataDir (1.15) is probed at runtime and the halo stays off where it is missing.
-contract = "1.13"
+name = "Computer use"
+version = "0.7.2"
+# 1.22: composer.toolbar, titlebar item, composer.add menu, Sessions.SetOwner and the plugin data
+# file API are used behind guards; Process stays the only privileged capability.
+contract = "1.22"
 os = ["windows"]
 # Rune's default-deny host policy: Process is needed to spawn the Rust overlay sidecar. Server
-# events, Store, App.PluginDataDir/ReducedMotion/Announce, I18n and System.CopyText need no
+# events, Store, Sessions, the plugin data file API, I18n and System.CopyText need no
 # privileged capability. The optional Node MCP proxy is a separate user-run MCP server.
 capabilities = ["process"]
 description = "An animated halo around the window an agent is driving with cua-driver, excluded from the agent's own screenshots."

@@ -7,6 +7,10 @@
   "setting.enabled.description": "Lo muestra alrededor de la ventana que el agente toca con cua-driver.",
   "setting.label": "Mostrar la etiqueta",
   "setting.label.description": "Una pequeña etiqueta sobre el halo que dice que opencode está usando este equipo.",
+  "setting.showTitlebar": "Mostrar estado en la barra de título",
+  "setting.showTitlebar.description": "Muestra la píldora de estado de Computer use en la barra de título. Mientras Computer use está manejando una app, sigue visible para que puedas pararlo.",
+  "setting.showComposerChip": "Mostrar el chip de computer use en el composer mientras se usa",
+  "setting.showComposerChip.description": "Muestra la app de destino y el botón Stop en la barra del composer mientras Computer use está activo.",
   "setting.palette": "Color",
   "setting.palette.description": "El degradado que recorre el borde de la ventana.",
   "setting.idle": "Se desvanece",
@@ -25,6 +29,15 @@
   "announce.target": "El agente está ahora en {{app}}",
   "announce.pid": "proceso {{pid}}",
   "announce.unknown": "otra ventana",
-  "command.toggle": "Alternar el halo de cua",
-  "command.toggle.description": "Activa o desactiva el halo alrededor de la ventana que maneja el agente."
+  "command.toggle": "Mostrar u ocultar el halo de computer use",
+  "command.toggle.description": "Activa o desactiva el halo alrededor de la ventana que maneja el agente.",
+  "composer.using": "Usando {{app}}",
+  "composer.stop": "Stop",
+  "titlebar.off": "Computer use: apagado",
+  "titlebar.idle": "Computer use: listo",
+  "titlebar.using": "Computer use: {{app}}",
+  "menu.stop": "Detener computer use",
+  "menu.hide": "Ocultar el halo de computer use",
+  "menu.show": "Mostrar el halo de computer use",
+  "titlebar.stopTitle": "Detener computer use"
 }

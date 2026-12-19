@@ -7,6 +7,7 @@
 //! Commands arrive on stdin, one per line, tab separated:
 //!   T <hwnd> <pid> <app> <window>   set the target window (0 / empty when unknown)
 //!   A                               activity: keep the halo awake and pulse it
+//!   C <screenX> <screenY> <kind>    click ripple at a screen point (Skydive style)
 //!   H                               hide now
 //!   Q                               quit
 //! Exits when stdin closes, so it never outlives the plugin that started it.
@@ -20,9 +21,10 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------------------------
 // Win32
@@ -51,6 +53,8 @@ mod ffi {
     pub type ENUMPROC = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
     pub type HWINEVENTHOOK = *mut c_void;
     pub type WINEVENTPROC = unsafe extern "system" fn(HWND, u32, i32, i32, u32, u32);
+    pub type HOOKPROC = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+    pub type HHOOK = *mut c_void;
 
     #[repr(C)]
     #[derive(Default)]
@@ -128,6 +132,26 @@ mod ffi {
     }
 
     #[repr(C)]
+    #[derive(Default)]
+    pub struct KBDLLHOOKSTRUCT {
+        pub vk_code: u32,
+        pub scan_code: u32,
+        pub flags: u32,
+        pub time: u32,
+        pub dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct MSLLHOOKSTRUCT {
+        pub pt: POINT,
+        pub mouse_data: u32,
+        pub flags: u32,
+        pub time: u32,
+        pub dw_extra_info: usize,
+    }
+
+    #[repr(C)]
     pub struct MSG {
         pub hwnd: HWND,
         pub message: u32,
@@ -173,6 +197,16 @@ mod ffi {
     pub const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
     pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
     pub const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+    pub const WH_KEYBOARD_LL: i32 = 13;
+    pub const WH_MOUSE_LL: i32 = 14;
+    pub const HC_ACTION: i32 = 0;
+    pub const WM_KEYDOWN: u32 = 0x0100;
+    pub const WM_SYSKEYDOWN: u32 = 0x0104;
+    pub const WM_MOUSEMOVE: u32 = 0x0200;
+    pub const LLKHF_INJECTED: u32 = 0x10;
+    pub const LLMHF_INJECTED: u32 = 0x1;
+    pub const VK_ESCAPE: u32 = 0x1B;
 
     #[link(name = "user32")]
     extern "system" {
@@ -247,6 +281,15 @@ mod ffi {
         ) -> HWINEVENTHOOK;
         pub fn TranslateMessage(msg: *const MSG) -> BOOL;
         pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+        pub fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: Option<HOOKPROC>,
+            hmod: HINSTANCE,
+            thread_id: u32,
+        ) -> HHOOK;
+        pub fn CallNextHookEx(hook: HHOOK, code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+        pub fn UnhookWindowsHookEx(hook: HHOOK) -> BOOL;
+        pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -312,6 +355,7 @@ mod ffi {
             size: *mut u32,
         ) -> BOOL;
         pub fn CloseHandle(handle: HANDLE) -> BOOL;
+        pub fn GetTickCount64() -> u64;
     }
 }
 
@@ -322,11 +366,28 @@ const GLOW_OUT: f32 = 26.0; // the glow reaches this far outside the window edge
 const INNER: f32 = 5.0; // and this far inside
 const RADIUS: f32 = 10.0; // corner radius of the window edge
 
+/// Logical-to-physical scale for a target window's DPI; 96 dpi is the unscaled baseline.
+fn scale_for_dpi(dpi: u32) -> f32 {
+    if dpi == 0 {
+        1.0
+    } else {
+        (dpi as f32 / 96.0).clamp(0.5, 4.0)
+    }
+}
+
+fn dpi_scale(hwnd: isize) -> f32 {
+    if hwnd == 0 {
+        1.0
+    } else {
+        scale_for_dpi(unsafe { ffi::GetDpiForWindow(hwnd as ffi::HWND) })
+    }
+}
+
 /// The tag drawn near the top edge of the halo unless `--no-label` or an empty `CUA_HALO_TEXT`
 /// turns it off.
 const DEFAULT_LABEL: &str = "opencode is using this window";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Rgb {
     r: u8,
     g: u8,
@@ -372,17 +433,22 @@ struct Frame {
     width: i32,
     height: i32,
     maximized: bool,
+    scale: f32,
 }
 
 fn paint(bits: *mut u32, bw: i32, bh: i32, frame: Frame, c1: Rgb, c2: Rgb) {
+    let scale = frame.scale.max(0.5);
+    let glow = GLOW_OUT * scale;
+    let inner = INNER * scale;
+    let core = 2.0 * scale;
     let hw = (frame.width as f32 * 0.5).max(1.0);
     let hh = (frame.height as f32 * 0.5).max(1.0);
-    let cx = GLOW_OUT + hw;
-    let cy = GLOW_OUT + hh;
+    let cx = glow + hw;
+    let cy = glow + hh;
     let rad = if frame.maximized {
         0.0
     } else {
-        RADIUS.min(hw).min(hh)
+        (RADIUS * scale).min(hw).min(hh)
     };
     let ex = (hw - rad).max(0.0);
     let ey = (hh - rad).max(0.0);
@@ -407,19 +473,24 @@ fn paint(bits: *mut u32, bw: i32, bh: i32, frame: Frame, c1: Rgb, c2: Rgb) {
             let px = x as f32 + 0.5;
             let qx = (px - cx).abs() - ex;
             let ox = qx.max(0.0);
-            // Signed distance to the window's rounded edge: negative inside.
-            let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad;
+            // Signed distance to the window's rounded edge: negative inside. The interior
+            // (the bulk of a large window) needs no square root: both offsets are zero there.
+            let d = if ox == 0.0 && oy == 0.0 {
+                qx.max(qy).min(0.0) - rad
+            } else {
+                (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad
+            };
 
-            let (alpha, color) = if d < -INNER {
+            let (alpha, color) = if d < -inner {
                 (0.0, c1)
-            } else if d < -2.0 {
-                let k = (1.0 - -d / (INNER + 1.0)).clamp(0.0, 1.0);
+            } else if d < -core {
+                let k = (1.0 - -d / (inner + core * 0.5)).clamp(0.0, 1.0);
                 (120.0 * k / 255.0, inner_color)
-            } else if d <= 2.0 {
+            } else if d <= core {
                 let t = ((px * dx + py * dy) - lo) / span;
                 (1.0, mix(c1, c2, t))
-            } else if d <= GLOW_OUT {
-                let k = (1.0 - d / GLOW_OUT).clamp(0.0, 1.0);
+            } else if d <= glow {
+                let k = (1.0 - d / glow).clamp(0.0, 1.0);
                 (175.0 * k.powf(1.7) / 255.0, mix(c1, c2, k))
             } else {
                 (0.0, c1)
@@ -436,6 +507,105 @@ fn paint(bits: *mut u32, bw: i32, bh: i32, frame: Frame, c1: Rgb, c2: Rgb) {
                 (a8 << 24) | (r << 16) | (g << 8) | b
             };
             unsafe { row.add(x as usize).write(value) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Click marks (Skydive style)
+//
+// A `C x y kind` feed line asks for a ripple at a screen point. The ripple is drawn into the
+// halo's own bitmap, which covers the whole target window plus its glow, so a click inside the
+// viewed window is always on the surface; points outside that bitmap are simply not drawn.
+
+#[derive(Clone, Copy)]
+struct Ripple {
+    x: i32,
+    y: i32,
+    at: Instant,
+}
+
+/// (radius in px, alpha 0..1) for a ripple of this age, or None once it has faded.
+/// Reduced motion gets one fixed ring instead of an expanding one.
+fn ripple_shape(age: Duration, motion: bool, scale: f32) -> Option<(f32, f32)> {
+    let scale = scale.max(0.5);
+    let millis = age.as_millis() as f32;
+    if motion {
+        if millis >= 600.0 {
+            return None;
+        }
+        let p = millis / 600.0;
+        Some(((6.0 + 26.0 * p) * scale, (1.0 - p) * 0.9))
+    } else if millis >= 400.0 {
+        None
+    } else {
+        Some((14.0 * scale, 0.9))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_ripples(
+    bits: *mut u32,
+    bw: i32,
+    bh: i32,
+    ripples: &[Ripple],
+    origin: (i32, i32),
+    scale: f32,
+    motion: bool,
+    c1: Rgb,
+    c2: Rgb,
+) {
+    if ripples.is_empty() || bw <= 0 || bh <= 0 {
+        return;
+    }
+    let now = Instant::now();
+    let color = mix(c1, c2, 0.5);
+    let thickness = (2.0 * scale.max(0.5)).max(1.0);
+    for ripple in ripples {
+        let Some((radius, alpha)) = ripple_shape(now.duration_since(ripple.at), motion, scale)
+        else {
+            continue;
+        };
+        let cx = (ripple.x - origin.0) as f32;
+        let cy = (ripple.y - origin.1) as f32;
+        let reach = radius + thickness + 1.0;
+        let x_lo = ((cx - reach).floor() as i32).max(0);
+        let x_hi = ((cx + reach).ceil() as i32).min(bw - 1);
+        let y_lo = ((cy - reach).floor() as i32).max(0);
+        let y_hi = ((cy + reach).ceil() as i32).min(bh - 1);
+        for y in y_lo..=y_hi {
+            let dy = y as f32 + 0.5 - cy;
+            let row = unsafe { bits.add((y * bw) as usize) };
+            for x in x_lo..=x_hi {
+                let dx = x as f32 + 0.5 - cx;
+                let dist = dx.hypot(dy);
+                let off = (dist - radius).abs();
+                let band = thickness * 0.5 + 0.5;
+                if off > band {
+                    continue;
+                }
+                let a = alpha * (1.0 - off / band).clamp(0.0, 1.0);
+                if a <= 0.0 {
+                    continue;
+                }
+                // Source-over onto the halo pixel (both premultiplied BGRA).
+                let dst = unsafe { row.add(x as usize).read() };
+                let keep = 1.0 - a;
+                let channel = |value: u8, shift: u32| {
+                    let back = ((dst >> shift) & 0xff) as f32;
+                    ((value as f32 * a + back * keep).round().clamp(0.0, 255.0)) as u32
+                };
+                let new_alpha = ((a * 255.0 + ((dst >> 24) & 0xff) as f32 * keep).round())
+                    .clamp(0.0, 255.0) as u32;
+                unsafe {
+                    row.add(x as usize).write(
+                        (new_alpha << 24)
+                            | (channel(color.r, 16) << 16)
+                            | (channel(color.g, 8) << 8)
+                            | channel(color.b, 0),
+                    );
+                }
+            }
         }
     }
 }
@@ -487,9 +657,10 @@ fn paint_label(bits: *mut u32, bw: i32, bh: i32, text: &str, scale: f32, c1: Rgb
             let pad_x = (12.0 * scale).round() as i32;
             let pad_y = (5.0 * scale).round() as i32;
             let (pw, ph) = (tw + 2 * pad_x, th + 2 * pad_y);
+            let glow = (GLOW_OUT * scale).round() as i32;
             let x0 = (bw - pw) / 2;
-            let y0 = GLOW_OUT as i32 + (8.0 * scale).round() as i32;
-            if x0 < GLOW_OUT as i32 + 8 || y0 + ph > bh {
+            let y0 = glow + (8.0 * scale).round() as i32;
+            if x0 < glow + (8.0 * scale).round() as i32 || y0 + ph > bh {
                 break 'work;
             }
 
@@ -642,6 +813,12 @@ struct Config {
     /// `--dump <path>`: write the first rendered halo as a BMP over a dark backdrop, so the
     /// artwork can be checked in isolation (the window itself is excluded from capture).
     dump: Option<String>,
+    /// `control.txt` next to the `--feed` file: where the Esc/mouse hooks append STOP/PAUSE.
+    control_path: Option<String>,
+    /// Esc-twice-to-stop hook (off with `--no-esc-stop` or `CUA_HALO_ESC_STOP=0`).
+    esc_stop: bool,
+    /// Real-mouse-move PAUSE hook (off with `CUA_HALO_YIELD=0`).
+    yield_enabled: bool,
 }
 
 /// What the halo is doing. Visibility and opacity are one value, so "shown at 0" and
@@ -708,6 +885,14 @@ struct Overlay {
     last_pos: (i32, i32),
     last_rect: ffi::RECT,
     proc_names: HashMap<u32, String>,
+    // Click ripples waiting to fade, drawn into the halo bitmap while they live.
+    ripples: Vec<Ripple>,
+    // The scaled glow (px) and scale the current bitmap was rendered with.
+    glow: i32,
+    scale: f32,
+    // Z-order cache for place_above: the `after` HWND last handed to SetWindowPos.
+    last_z_after: isize,
+    z_placed: bool,
 }
 
 impl Overlay {
@@ -766,6 +951,11 @@ impl Overlay {
             last_pos: (i32::MIN, i32::MIN),
             last_rect: ffi::RECT::default(),
             proc_names: HashMap::new(),
+            ripples: Vec::new(),
+            glow: GLOW_OUT as i32,
+            scale: 1.0,
+            last_z_after: 0,
+            z_placed: false,
         };
         overlay.log(&format!(
             "started: dpi-awareness={} dpi={} hooks={} motion={}",
@@ -810,12 +1000,41 @@ impl Overlay {
                     Some(target)
                 };
                 self.resolved = 0;
+                RESOLVED_HWND.store(0, Ordering::Relaxed);
+                self.z_placed = false;
                 self.last_resolve = None;
                 self.touch();
             }
             "A" => self.touch(),
+            "C" => {
+                // `C <screenX> <screenY> <kind>`: a click ripple (Skydive style).
+                let kind = fields.get(3).copied().unwrap_or("");
+                let x = fields.get(1).and_then(|v| v.trim().parse::<i32>().ok());
+                let y = fields.get(2).and_then(|v| v.trim().parse::<i32>().ok());
+                if let (Some(x), Some(y)) = (x, y) {
+                    if [
+                        "click", "double", "right", "type", "hover", "scroll", "drag",
+                    ]
+                    .contains(&kind)
+                    {
+                        if self.ripples.len() >= 16 {
+                            self.ripples.remove(0);
+                        }
+                        self.ripples.push(Ripple {
+                            x,
+                            y,
+                            at: Instant::now(),
+                        });
+                        self.touch();
+                    }
+                }
+            }
             "H" => {
                 self.target = None;
+                self.resolved = 0;
+                RESOLVED_HWND.store(0, Ordering::Relaxed);
+                self.z_placed = false;
+                self.ripples.clear();
                 self.last_activity = None;
             }
             _ => {}
@@ -839,6 +1058,11 @@ impl Overlay {
             None => false,
         };
 
+        // Fade click ripples out on the same clock the painter uses for them.
+        let motion = self.cfg.motion;
+        self.ripples
+            .retain(|r| ripple_shape(now.duration_since(r.at), motion, 1.0).is_some());
+
         // Re-resolve an app/pid target now and then: the window it means can change.
         if active {
             let stale = self.resolved == 0
@@ -851,8 +1075,10 @@ impl Overlay {
             if stale {
                 let before = self.resolved;
                 self.resolved = self.resolve();
+                RESOLVED_HWND.store(self.resolved, Ordering::Relaxed);
                 self.last_resolve = Some(now);
                 if self.resolved != before {
+                    self.z_placed = false;
                     self.log(&format!("resolved -> hwnd {}", self.resolved));
                 }
             }
@@ -909,6 +1135,15 @@ impl Overlay {
                 if matches!(transition, Some(Transition::Hide)) {
                     unsafe { ffi::ShowWindow(self.hwnd, ffi::SW_HIDE) };
                 }
+                if !active {
+                    // The idle fade is a goodbye, not a pause: forget the target so the
+                    // hidden loop polls at the slow rate and never resurrects it.
+                    self.target = None;
+                    self.resolved = 0;
+                    RESOLVED_HWND.store(0, Ordering::Relaxed);
+                    self.z_placed = false;
+                    self.ripples.clear();
+                }
                 // Idle is cheap: poll rarely, the window hook says when to hurry.
                 return if self.target.is_some() {
                     Duration::from_millis(120)
@@ -926,12 +1161,16 @@ impl Overlay {
         }
 
         let maximized = is_zoomed(self.resolved);
+        let scale = dpi_scale(self.resolved);
+        let glow = (GLOW_OUT * scale).round() as i32;
         let mut fresh = false;
-        if w + 2 * GLOW_OUT as i32 != self.bmp_w
-            || h + 2 * GLOW_OUT as i32 != self.bmp_h
+        if w + 2 * glow != self.bmp_w
+            || h + 2 * glow != self.bmp_h
             || maximized != self.maximized
+            || (scale - self.scale).abs() > 0.01
+            || !self.ripples.is_empty()
         {
-            self.render(w, h, maximized);
+            self.render(w, h, maximized, scale, (rect.left - glow, rect.top - glow));
             fresh = true;
             self.log(&format!(
                 "frame {}x{} at {},{} target dpi={}",
@@ -945,8 +1184,8 @@ impl Overlay {
         self.last_rect = rect;
 
         let dst = ffi::POINT {
-            x: rect.left - GLOW_OUT as i32,
-            y: rect.top - GLOW_OUT as i32,
+            x: rect.left - self.glow,
+            y: rect.top - self.glow,
         };
         let a8 = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
         let blend = ffi::BLENDFUNCTION {
@@ -1028,12 +1267,14 @@ impl Overlay {
         }
     }
 
-    fn render(&mut self, w: i32, h: i32, maximized: bool) {
+    fn render(&mut self, w: i32, h: i32, maximized: bool, scale: f32, origin: (i32, i32)) {
         self.free_bitmap();
         self.uploaded = false;
         self.maximized = maximized;
-        self.bmp_w = w + 2 * GLOW_OUT as i32;
-        self.bmp_h = h + 2 * GLOW_OUT as i32;
+        self.scale = scale;
+        self.glow = (GLOW_OUT * scale).round() as i32;
+        self.bmp_w = w + 2 * self.glow;
+        self.bmp_h = h + 2 * self.glow;
         if self.bmp_w <= 0 || self.bmp_h <= 0 {
             return;
         }
@@ -1072,17 +1313,12 @@ impl Overlay {
                     width: w,
                     height: h,
                     maximized,
+                    scale,
                 },
                 self.cfg.color,
                 self.cfg.color2,
             );
             if let Some(text) = self.cfg.label.as_deref() {
-                let dpi = ffi::GetDpiForWindow(self.resolved as ffi::HWND);
-                let scale = if dpi == 0 {
-                    1.0
-                } else {
-                    (dpi as f32 / 96.0).clamp(1.0, 3.0)
-                };
                 paint_label(
                     bits as *mut u32,
                     self.bmp_w,
@@ -1093,6 +1329,18 @@ impl Overlay {
                     self.cfg.color2,
                 );
             }
+            // Ripples last, so a click mark reads over the label as well as the edge.
+            paint_ripples(
+                bits as *mut u32,
+                self.bmp_w,
+                self.bmp_h,
+                &self.ripples,
+                origin,
+                scale,
+                self.cfg.motion,
+                self.cfg.color,
+                self.cfg.color2,
+            );
             if let Some(path) = self.cfg.dump.take() {
                 dump_bitmap(bits as *const u32, self.bmp_w, self.bmp_h, &path);
             }
@@ -1116,8 +1364,9 @@ impl Overlay {
     }
 
     /// Keeps the halo directly above its window in z-order, so windows that cover the
-    /// target also cover the halo (the original's `PlaceAbove`).
-    fn place_above(&self) {
+    /// target also cover the halo (the original's `PlaceAbove`). The last `after` handed to
+    /// SetWindowPos is remembered, so a steady frame does not re-place the window every tick.
+    fn place_above(&mut self) {
         if self.resolved == 0 {
             return;
         }
@@ -1128,6 +1377,8 @@ impl Overlay {
             let topmost = ffi::GetWindowLongW(win, ffi::GWL_EXSTYLE) & ffi::WS_EX_TOPMOST != 0;
             let prev = ffi::GetWindow(win, ffi::GW_HWNDPREV);
             if prev == self.hwnd {
+                self.last_z_after = prev as isize;
+                self.z_placed = true;
                 return;
             }
             let after = if topmost {
@@ -1135,7 +1386,12 @@ impl Overlay {
             } else {
                 prev
             };
+            if self.z_placed && self.last_z_after == after as isize {
+                return;
+            }
             ffi::SetWindowPos(self.hwnd, after, 0, 0, 0, 0, flags);
+            self.last_z_after = after as isize;
+            self.z_placed = true;
         }
     }
 
@@ -1348,14 +1604,22 @@ unsafe extern "system" fn window_proc(
 /// cleared by the loop, so one burst of events costs one extra frame, not one per event.
 static MOVED: AtomicBool = AtomicBool::new(false);
 
+/// The target window the overlay currently follows (0 when none). The global window hooks
+/// report every window on the desktop; only this one's events may hurry the loop.
+static RESOLVED_HWND: AtomicIsize = AtomicIsize::new(0);
+
 unsafe extern "system" fn window_event(
-    _hwnd: ffi::HWND,
+    hwnd: ffi::HWND,
     event: u32,
     _object: i32,
     _child: i32,
     _thread: u32,
     _time: u32,
 ) {
+    let resolved = RESOLVED_HWND.load(Ordering::Relaxed);
+    if resolved == 0 || hwnd as isize != resolved {
+        return;
+    }
     if event == ffi::EVENT_OBJECT_LOCATIONCHANGE
         || event == ffi::EVENT_OBJECT_SHOW
         || event == ffi::EVENT_OBJECT_HIDE
@@ -1413,14 +1677,76 @@ fn create_window() -> Option<ffi::HWND> {
 // ---------------------------------------------------------------------------------------------
 // Main
 
+/// Drains every complete line from `buffer`, leaving any partial tail (including half a
+/// multi-byte character, whose bytes never contain '\n') buffered for the next chunk. The feed
+/// never quits the sidecar, so empty lines and "Q" are dropped here.
+fn pop_lines(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(at) = buffer.iter().position(|b| *b == b'\n') {
+        let raw: Vec<u8> = buffer.drain(..=at).collect();
+        let text = String::from_utf8_lossy(&raw);
+        let text = text.trim_start_matches(['\u{feff}', '\u{fffe}']).trim_end();
+        if !text.is_empty() && text != "Q" {
+            lines.push(text.to_string());
+        }
+    }
+    lines
+}
+
+/// The last state line (`T`/`H`) in `text`. When `truncated_head` is set the first segment is
+/// the middle of a line (the 8 KiB replay window started mid-line) and is skipped.
+fn last_state_line(text: &str, truncated_head: bool) -> Option<String> {
+    let mut found: Option<String> = None;
+    for (index, raw) in text.split('\n').enumerate() {
+        if truncated_head && index == 0 {
+            continue;
+        }
+        let line = raw.trim_start_matches(['\u{feff}', '\u{fffe}']).trim_end();
+        if line == "H" || line == "T" || line.starts_with("T\t") {
+            found = Some(line.to_string());
+        }
+    }
+    found
+}
+
+/// A feed modified moments ago may hold a `T` written while this sidecar was still starting;
+/// an older one is stale history and must not resurrect a target.
+fn should_replay(len: u64, age: Option<Duration>) -> bool {
+    len > 0 && age.is_some_and(|a| a < Duration::from_secs(2))
+}
+
+/// The last `T`/`H` line of a freshly modified feed file, if there is one to replay.
+fn recent_state_line(path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = std::fs::metadata(path).ok()?;
+    let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
+    if !should_replay(meta.len(), age) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let start = meta.len().saturating_sub(8192);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    last_state_line(&String::from_utf8_lossy(&buf), start > 0)
+}
+
 /// `--feed <file>`: a second command source. The MCP proxy sees the real `tools/call` arguments,
-/// including the ones an agent builds in code, and appends `T`/`A`/`H` lines here. Only what is
-/// written after the sidecar starts counts, and a shorter file means it was truncated.
+/// including the ones an agent builds in code, and appends `T`/`A`/`H`/`C` lines here. A shorter
+/// file means it was truncated (the proxy bounds it at 512 KiB) and reading restarts at 0. At
+/// startup the last state line of a just-modified feed is replayed once, closing the race where
+/// the proxy's `T` lands while this process is still coming up.
 fn tail_feed(tx: mpsc::Sender<String>, path: String) {
     use std::io::{Read, Seek, SeekFrom};
     std::thread::spawn(move || {
+        let replay = recent_state_line(&path);
         let mut offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let mut partial = String::new();
+        if let Some(line) = replay {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+        let mut pending: Vec<u8> = Vec::new();
         loop {
             std::thread::sleep(Duration::from_millis(80));
             let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
@@ -1428,7 +1754,7 @@ fn tail_feed(tx: mpsc::Sender<String>, path: String) {
             };
             if len < offset {
                 offset = 0;
-                partial.clear();
+                pending.clear();
             }
             if len == offset {
                 continue;
@@ -1444,12 +1770,9 @@ fn tail_feed(tx: mpsc::Sender<String>, path: String) {
                 continue;
             }
             offset += chunk.len() as u64;
-            partial.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(at) = partial.find('\n') {
-                let line: String = partial.drain(..=at).collect();
-                let text = line.trim_start_matches(['\u{feff}', '\u{fffe}']).trim_end();
-                // The feed never quits the sidecar: only its owner may.
-                if !text.is_empty() && text != "Q" && tx.send(text.to_string()).is_err() {
+            pending.extend_from_slice(&chunk);
+            for line in pop_lines(&mut pending) {
+                if tx.send(line).is_err() {
                     return;
                 }
             }
@@ -1482,6 +1805,141 @@ fn read_commands(feed: Option<String>) -> Receiver<String> {
         let _ = tx.send("Q".to_string());
     });
     rx
+}
+
+// ---------------------------------------------------------------------------------------------
+// Skydive hooks: Esc twice stops, real mouse movement pauses
+//
+// A WH_KEYBOARD_LL / WH_MOUSE_LL pair on its own thread with a message loop. Injected events
+// (the agent's own synthetic input) are ignored, and nothing is recorded while the halo is not
+// visible. STOP asks the main loop to hide; PAUSE only tells the proxy to wait a beat.
+
+/// True while the halo is drawn over a target; the hooks stay silent otherwise.
+static HALO_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// Set by the keyboard hook on a double Esc; consumed by the main loop, which hides the halo.
+static ESC_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// GetTickCount64 stamps of the last real Esc and the last PAUSE line written (0 = none).
+static LAST_ESC_TICK: AtomicU64 = AtomicU64::new(0);
+static LAST_PAUSE_TICK: AtomicU64 = AtomicU64::new(0);
+/// control.txt next to the feed file, set once by the hook thread before installing anything.
+static CONTROL_PATH: OnceLock<String> = OnceLock::new();
+
+fn unix_ms_now() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn control_line(kind: &str, unix_ms: u128) -> String {
+    format!("{kind}\t{unix_ms}")
+}
+
+fn append_control(kind: &str) {
+    use std::io::Write;
+    let Some(path) = CONTROL_PATH.get() else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{}", control_line(kind, unix_ms_now()));
+    }
+}
+
+/// Two real Esc presses less than a second apart (monotonic tick stamps).
+fn esc_is_double(previous: u64, now: u64) -> bool {
+    previous != 0 && now >= previous && now - previous < 1000
+}
+
+/// PAUSE lines are written at most once every 250 ms while the user keeps moving the mouse.
+fn pause_due(last: u64, now: u64) -> bool {
+    last == 0 || (now >= last && now - last >= 250)
+}
+
+unsafe extern "system" fn keyboard_hook(
+    code: i32,
+    wparam: ffi::WPARAM,
+    lparam: ffi::LPARAM,
+) -> ffi::LRESULT {
+    if code == ffi::HC_ACTION
+        && (wparam as u32 == ffi::WM_KEYDOWN || wparam as u32 == ffi::WM_SYSKEYDOWN)
+        && HALO_VISIBLE.load(Ordering::Relaxed)
+    {
+        let info = &*(lparam as *const ffi::KBDLLHOOKSTRUCT);
+        if info.flags & ffi::LLKHF_INJECTED == 0 && info.vk_code == ffi::VK_ESCAPE {
+            let now = ffi::GetTickCount64();
+            let previous = LAST_ESC_TICK.swap(now, Ordering::Relaxed);
+            if esc_is_double(previous, now) {
+                append_control("STOP");
+                LAST_ESC_TICK.store(0, Ordering::Relaxed);
+                HALO_VISIBLE.store(false, Ordering::Relaxed);
+                ESC_STOP_REQUESTED.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    ffi::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+unsafe extern "system" fn mouse_hook(
+    code: i32,
+    wparam: ffi::WPARAM,
+    lparam: ffi::LPARAM,
+) -> ffi::LRESULT {
+    if code == ffi::HC_ACTION
+        && wparam as u32 == ffi::WM_MOUSEMOVE
+        && HALO_VISIBLE.load(Ordering::Relaxed)
+    {
+        let info = &*(lparam as *const ffi::MSLLHOOKSTRUCT);
+        if info.flags & ffi::LLMHF_INJECTED == 0 {
+            let now = ffi::GetTickCount64();
+            if pause_due(LAST_PAUSE_TICK.load(Ordering::Relaxed), now) {
+                LAST_PAUSE_TICK.store(now, Ordering::Relaxed);
+                append_control("PAUSE");
+            }
+        }
+    }
+    ffi::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+fn hook_thread(control_path: Option<String>, esc_stop: bool, yield_enabled: bool) {
+    if let Some(path) = control_path {
+        let _ = CONTROL_PATH.set(path);
+    }
+    if CONTROL_PATH.get().is_none() {
+        return;
+    }
+    unsafe {
+        let module = ffi::GetModuleHandleW(std::ptr::null());
+        let keyboard = if esc_stop {
+            ffi::SetWindowsHookExW(ffi::WH_KEYBOARD_LL, Some(keyboard_hook), module, 0)
+        } else {
+            std::ptr::null_mut()
+        };
+        let mouse = if yield_enabled {
+            ffi::SetWindowsHookExW(ffi::WH_MOUSE_LL, Some(mouse_hook), module, 0)
+        } else {
+            std::ptr::null_mut()
+        };
+        if keyboard.is_null() && mouse.is_null() {
+            return;
+        }
+        // Low-level hooks are dispatched by this thread's message loop; the process exit on
+        // quit takes the thread with it, so the loop only ends on WM_QUIT or error.
+        let mut message: ffi::MSG = std::mem::zeroed();
+        while ffi::GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            ffi::TranslateMessage(&message);
+            ffi::DispatchMessageW(&message);
+        }
+        if !keyboard.is_null() {
+            ffi::UnhookWindowsHookEx(keyboard);
+        }
+        if !mouse.is_null() {
+            ffi::UnhookWindowsHookEx(mouse);
+        }
+    }
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -1523,6 +1981,9 @@ fn config() -> Config {
             .or_else(|| Some(DEFAULT_LABEL.to_string()))
             .filter(|v| !v.trim().is_empty())
     };
+    let esc_stop = !args.iter().any(|a| a == "--no-esc-stop")
+        && !env("CUA_HALO_ESC_STOP").is_some_and(|v| v.trim() == "0");
+    let yield_enabled = !env("CUA_HALO_YIELD").is_some_and(|v| v.trim() == "0");
 
     Config {
         idle_ms,
@@ -1533,13 +1994,29 @@ fn config() -> Config {
         log,
         label,
         dump,
+        // Filled in by main() from the --feed path: same folder, named control.txt.
+        control_path: None,
+        esc_stop,
+        yield_enabled,
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let commands = read_commands(arg_value(&args, "--feed"));
-    let Some(mut overlay) = Overlay::new(config()) else {
+    let feed_path = arg_value(&args, "--feed");
+    let commands = read_commands(feed_path.clone());
+    let mut cfg = config();
+    cfg.control_path = feed_path.as_deref().and_then(|path| {
+        std::path::Path::new(path)
+            .parent()
+            .map(|dir| dir.join("control.txt").to_string_lossy().into_owned())
+    });
+    if (cfg.esc_stop || cfg.yield_enabled) && cfg.control_path.is_some() {
+        let control = cfg.control_path.clone();
+        let (esc_stop, yield_enabled) = (cfg.esc_stop, cfg.yield_enabled);
+        std::thread::spawn(move || hook_thread(control, esc_stop, yield_enabled));
+    }
+    let Some(mut overlay) = Overlay::new(cfg) else {
         return;
     };
     overlay.log("started");
@@ -1571,12 +2048,161 @@ fn main() {
             }
         }
 
+        if ESC_STOP_REQUESTED.swap(false, Ordering::Relaxed) {
+            // Esc twice: the hook already told the proxy (STOP); hide here as well.
+            overlay.command("H");
+            HALO_VISIBLE.store(false, Ordering::Relaxed);
+        }
+
         let moved = MOVED.swap(false, Ordering::Relaxed);
         let wait = overlay.tick();
-        // A window moved while we were asleep: follow it now, not on the next frame.
-        let wait = if moved { Duration::ZERO } else { wait };
+        HALO_VISIBLE.store(
+            matches!(overlay.phase, Phase::Shown { .. }) && overlay.target.is_some(),
+            Ordering::Relaxed,
+        );
+        // A window moved while we were asleep: follow it promptly, but keep a 16 ms floor
+        // between frames so a burst of move events cannot spin the loop.
+        let wait = if moved {
+            Duration::from_millis(16)
+        } else {
+            wait
+        };
         if !wait.is_zero() {
             std::thread::sleep(wait);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_parse_trims_and_lowercases() {
+        let target = Target::parse(&["T", " 42 ", "7", " Notepad ", " Untitled\t"]);
+        assert_eq!(target.hwnd, 42);
+        assert_eq!(target.pid, 7);
+        assert_eq!(target.app, "notepad");
+        assert_eq!(target.window, "untitled");
+        assert!(!target.is_empty());
+        assert!(Target::parse(&["T"]).is_empty());
+        assert!(Target::parse(&["T", "x", "y"]).is_empty());
+    }
+
+    #[test]
+    fn advance_transitions() {
+        // Still (reduced motion): appears at the fixed strength in one step.
+        let (phase, transition) = advance(Phase::Hidden, 1.0, false);
+        assert!(matches!(transition, Some(Transition::Show)));
+        assert!(matches!(phase, Phase::Shown { alpha } if (alpha - 0.9).abs() < 0.001));
+        // Still fading out: an almost-gone halo hides at once.
+        let (phase, transition) = advance(Phase::Shown { alpha: 0.01 }, 0.0, false);
+        assert!(matches!(phase, Phase::Hidden));
+        assert!(matches!(transition, Some(Transition::Hide)));
+        // Hidden stays hidden at goal 0, with no transition to announce.
+        let (phase, transition) = advance(Phase::Hidden, 0.0, true);
+        assert!(matches!(phase, Phase::Hidden));
+        assert!(transition.is_none());
+        // Motion ramps: a fresh halo rises but is not there in one step.
+        let (phase, transition) = advance(Phase::Hidden, 1.0, true);
+        assert!(matches!(transition, Some(Transition::Show)));
+        assert!(matches!(phase, Phase::Shown { alpha } if alpha > 0.4 && alpha < 0.5));
+    }
+
+    #[test]
+    fn pop_lines_keeps_split_utf8_and_drops_q() {
+        let mut buffer: Vec<u8> = Vec::new();
+        buffer.extend_from_slice(b"T\t1\t2\tCaf");
+        buffer.push(0xc3); // first half of 'é': no newline yet, nothing decoded
+        assert!(pop_lines(&mut buffer).is_empty());
+        buffer.push(0xa9);
+        buffer.extend_from_slice(b"\nQ\nH\npartial");
+        assert_eq!(pop_lines(&mut buffer), vec!["T\t1\t2\tCafé", "H"]);
+        assert_eq!(buffer.as_slice(), b"partial".as_slice());
+    }
+
+    #[test]
+    fn last_state_line_picks_the_last_t_or_h() {
+        assert_eq!(
+            last_state_line("T\t1\t2\nA\nH\n", false).as_deref(),
+            Some("H")
+        );
+        assert_eq!(
+            last_state_line("T\t1\t2\nA\nC\t5\t6\tclick\n", false).as_deref(),
+            Some("T\t1\t2")
+        );
+        // A replay window that started mid-line skips that first fragment.
+        assert_eq!(
+            last_state_line("2\t3\tApp\nT\t9\t9\n", true).as_deref(),
+            Some("T\t9\t9")
+        );
+        assert_eq!(last_state_line("A\nC\t1\t2\tclick\n", false), None);
+    }
+
+    #[test]
+    fn should_replay_only_for_a_fresh_nonempty_feed() {
+        assert!(should_replay(10, Some(Duration::from_millis(100))));
+        assert!(!should_replay(10, Some(Duration::from_secs(3))));
+        assert!(!should_replay(0, Some(Duration::from_millis(1))));
+        assert!(!should_replay(10, None));
+    }
+
+    #[test]
+    fn recent_state_line_reads_a_fresh_temp_feed() {
+        let path = std::env::temp_dir().join(format!(
+            "cua-halo-feed-test-{}-{}.txt",
+            std::process::id(),
+            unix_ms_now()
+        ));
+        let path_text = path.to_string_lossy().into_owned();
+        std::fs::write(&path, "T\t1\t2\tApp\tWin\nA\nH\n").unwrap();
+        assert_eq!(recent_state_line(&path_text).as_deref(), Some("H"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dpi_scale_is_relative_to_96() {
+        assert_eq!(scale_for_dpi(0), 1.0);
+        assert_eq!(scale_for_dpi(96), 1.0);
+        assert_eq!(scale_for_dpi(144), 1.5);
+        assert_eq!(scale_for_dpi(192), 2.0);
+    }
+
+    #[test]
+    fn ripple_shape_expands_or_stays_fixed() {
+        let (radius, alpha) = ripple_shape(Duration::from_millis(300), true, 1.0).unwrap();
+        assert!((radius - 19.0).abs() < 0.01);
+        assert!((alpha - 0.45).abs() < 0.01);
+        assert!(ripple_shape(Duration::from_millis(600), true, 1.0).is_none());
+        // Reduced motion: same ring at 0 ms and at 399 ms, gone at 400 ms.
+        assert_eq!(
+            ripple_shape(Duration::ZERO, false, 2.0),
+            ripple_shape(Duration::from_millis(399), false, 2.0)
+        );
+        assert!(ripple_shape(Duration::from_millis(400), false, 1.0).is_none());
+    }
+
+    #[test]
+    fn esc_and_pause_timing_rules() {
+        assert!(esc_is_double(1000, 1999));
+        assert!(!esc_is_double(1000, 2000));
+        assert!(!esc_is_double(0, 10));
+        assert!(pause_due(0, 0));
+        assert!(!pause_due(1000, 1249));
+        assert!(pause_due(1000, 1250));
+        assert_eq!(control_line("STOP", 42), "STOP\t42");
+    }
+
+    #[test]
+    fn parse_color_accepts_hex_only() {
+        assert_eq!(
+            parse_color("#7C5CFF"),
+            Some(Rgb {
+                r: 0x7c,
+                g: 0x5c,
+                b: 0xff
+            })
+        );
+        assert_eq!(parse_color("red"), None);
     }
 }

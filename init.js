@@ -6,14 +6,16 @@
 // cannot express what the halo needs: per-pixel alpha, a z-order slot directly above its target
 // instead of above every window, and exclusion from screen capture so the agent never sees it.
 //
-// Contract 1.13 with capability gates: the halo needs App.PluginDataDir (1.15) to find the
-// sidecar; reduced motion (1.14) and the screen-reader announcement (1.15) are used when present.
+// Contract 1.22. The optional UI contributions (composer toolbar, titlebar pill, composer "+"
+// menu, session badge, Stop control file) are added behind guards so a host that refuses one
+// keeps the rest of the halo working.
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const Targets = require("./targets");
 
 const OVERLAY = "opencode-rune-cua-overlay.exe";
+const CONTROL_FILE = "control.txt";
 
 // What the agent-facing side needs: a local MCP server that runs `cua-driver mcp`. The copy
 // button hands over the command so the MCP dialog is one paste away.
@@ -69,12 +71,27 @@ module.exports = plugin.defineWindow((ctx) => {
 	const process = ctx.GetService("Process");
 	const server = ctx.GetService("Server");
 	const store = ctx.GetService("Store");
+	let sessions;
+	try {
+		sessions = ctx.GetService("Sessions");
+	} catch (e) {}
 
-	const prefs = store.Value("prefs", { enabled: true, idleSeconds: DEFAULT_IDLE, palette: "iris", label: true });
+	const prefs = store.Value("prefs", {
+		enabled: true,
+		idleSeconds: DEFAULT_IDLE,
+		palette: "iris",
+		label: true,
+		showTitlebar: false,
+		showComposerChip: true,
+	});
 	let disposed = false;
 	let overlay = undefined;
 	let current = undefined;
+	let ownedSession = undefined;
+	let controlWrite = Promise.resolve();
 	let lastLine = "";
+	// True when the overlay was just (re)started and has not been handed `current` again yet.
+	let targetPending = false;
 	const recent = new Map();
 	let latest;
 	let announced = "";
@@ -100,6 +117,8 @@ module.exports = plugin.defineWindow((ctx) => {
 			idleSeconds: tonumber(value.idleSeconds) ?? DEFAULT_IDLE,
 			palette: typeof value.palette === "string" ? value.palette : "iris",
 			label: value.label !== false,
+			showTitlebar: value.showTitlebar === true,
+			showComposerChip: value.showComposerChip !== false,
 		};
 	}
 
@@ -173,6 +192,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		const handle = overlay;
 		overlay = undefined;
 		lastLine = "";
+		targetPending = false;
 		if (!handle) {
 			return;
 		}
@@ -218,14 +238,24 @@ module.exports = plugin.defineWindow((ctx) => {
 		if (!settings().label) {
 			args.push("--no-label");
 		}
-		const handle = process.Spawn({
-			program: dir + "\\" + OVERLAY,
-			args: args,
-			cwd: dir,
-			keepStdin: true,
-		});
+		let handle;
+		try {
+			handle = process.Spawn({
+				program: dir + "\\" + OVERLAY,
+				args: args,
+				cwd: dir,
+				keepStdin: true,
+			});
+		} catch (e) {
+			// Some builds throw instead of emitting Exited.error; neither may escape the handler.
+			overlay = undefined;
+			lastError = String(e);
+			changed.Fire();
+			return undefined;
+		}
 		overlay = handle;
 		lastLine = "";
+		targetPending = true;
 		lastError = undefined;
 		changed.Fire();
 		handle.Exited.Connect((exit) => {
@@ -253,17 +283,30 @@ module.exports = plugin.defineWindow((ctx) => {
 		return handle;
 	}
 
+	function targetLineOf(target) {
+		return ["T", String(target.hwnd), String(target.pid), Targets.clean(target.app), Targets.clean(target.window)].join("\t");
+	}
+
 	function send(line, targetLine = false) {
 		if (disposed || !settings().enabled) {
 			return;
 		}
+		const fresh = targetPending || !(overlay && overlay.Running());
 		const handle = startOverlay();
 		if (!handle) {
 			return;
 		}
 		try {
+			// A freshly started overlay knows no target: hand it the current one again before
+			// anything else, so an "A" is never the first thing a new sidecar hears.
+			if (fresh && current && line !== "H" && !(targetLine && line === targetLineOf(current))) {
+				const t = targetLineOf(current);
+				handle.Write(t + "\n");
+				lastLine = t;
+			}
 			handle.Write((targetLine && line === lastLine ? "A" : line) + "\n");
 			if (targetLine) lastLine = line;
+			targetPending = false;
 		} catch (e) {
 			lastError = String(e);
 			stopOverlay();
@@ -271,24 +314,85 @@ module.exports = plugin.defineWindow((ctx) => {
 		}
 	}
 
-	function setTarget(target) {
+	// Marks the session whose agent is driving the halo with a small badge, and clears it when the
+	// halo is hidden or another session takes over. The host method is guarded for older builds.
+	function setOwner(sessionId, owned) {
+		if (!sessions || typeof sessions.SetOwner !== "function") {
+			return;
+		}
+		try {
+			sessions.SetOwner(sessionId, owned ? { badge: "cua" } : null);
+		} catch (e) {}
+	}
+
+	function claimOwner(sessionId) {
+		const id = typeof sessionId === "string" && sessionId !== "" ? sessionId : undefined;
+		if (ownedSession === id) {
+			return;
+		}
+		if (ownedSession !== undefined) {
+			setOwner(ownedSession, false);
+		}
+		ownedSession = id;
+		if (id !== undefined) {
+			setOwner(id, true);
+		}
+	}
+
+	// The overlay and the proxy both append to control.txt next to feed.txt. The plugin API only
+	// replaces whole files, so read the current lines and append ours without dropping them.
+	async function writeControl(line) {
+		try {
+			if (typeof app.ReadDataFileAsync !== "function" || typeof app.WriteDataFileAsync !== "function") {
+				return;
+			}
+			let previous = "";
+			try {
+				const text = await app.ReadDataFileAsync(CONTROL_FILE);
+				if (typeof text === "string") {
+					previous = text;
+				}
+			} catch (e) {}
+			const prefix = previous !== "" && !previous.endsWith("\n") ? previous + "\n" : previous;
+			await app.WriteDataFileAsync(CONTROL_FILE, prefix + line + "\n");
+		} catch (e) {}
+	}
+
+	function appendControl(line) {
+		controlWrite = controlWrite.then(() => writeControl(line), () => writeControl(line));
+		return controlWrite;
+	}
+
+	function stopHalo() {
+		hideHalo();
+		// Same line the overlay's Esc-twice hook writes; the proxy stops the next tool call on it.
+		return appendControl("STOP\t" + String(Date.now()));
+	}
+
+	function setTarget(target, sessionId) {
 		current = target;
 		currentLabel = labelOf(target);
+		claimOwner(sessionId);
 		seen = seen + 1;
 		changed.Fire();
-		const line = [
-			"T",
-			String(target.hwnd),
-			String(target.pid),
-			Targets.clean(target.app),
-			Targets.clean(target.window),
-		].join("\t");
 		announce(target);
-		send(line, true);
+		send(targetLineOf(target), true);
+	}
+
+	// One way to drop the halo: forget the target and tell a running overlay to hide.
+	function hideHalo() {
+		latest = current = undefined;
+		lastLine = announced = currentLabel = "";
+		claimOwner(undefined);
+		if (overlay && overlay.Running()) {
+			send("H");
+		}
+		changed.Fire();
 	}
 
 	// Retain only call identities. A late result cannot take focus from a newer action.
-	function onToolPart(part) {
+	function onToolPart(part, sessionId) {
+		const sid = typeof sessionId === "string" && sessionId !== "" ? sessionId : undefined;
 		const state = isTable(part.state) ? part.state : {};
 		if (state.status === "pending") return;
 		// A few hosts send the input as a JSON string; read it like the table the rest of the code expects.
@@ -302,24 +406,41 @@ module.exports = plugin.defineWindow((ctx) => {
 		}
 		const id = part.id || part.callID;
 		let call = id && recent.get(id);
+		const name = part.name || part.tool || (call ? call.name : undefined);
+		if (call && typeof name === "string") {
+			call.name = name;
+		}
+		if (call && sid !== undefined) {
+			call.sessionId = sid;
+		}
+		// computer({stop:true}) is judged on the input of every event, not only the first: the
+		// running event may carry no input yet, and the name may only be known from an earlier one.
+		if (typeof name === "string" && Targets.named(name, "computer") && isTable(input) && input.stop === true) {
+			if (!call) {
+				call = { done: true, name: name, sessionId: sid };
+				if (id) {
+					if (recent.size >= 256) recent.delete(recent.keys().next().value);
+					recent.set(id, call);
+				}
+			}
+			call.done = true;
+			hideHalo();
+			return;
+		}
 		if (!call) {
-			const name = part.name || part.tool;
 			if (typeof name !== "string" || state.status === "error") return;
 			const code = Targets.named(name, "execute") && isTable(input)
 				? Targets.fromCode(input.code) : undefined;
 			const hide = Targets.named(name, "end_session") || Targets.named(name, "kill_app") || (code ? code.hide : false);
 			const tool = Targets.tool(name) ?? (code ? code.tool : undefined);
 			if (!hide && !tool && !name.includes("browser")) return;
-			call = { done: hide };
+			call = { done: hide, name: name, sessionId: sid };
 			if (id) {
 				if (recent.size >= 256) recent.delete(recent.keys().next().value);
 				recent.set(id, call);
 			}
 			if (hide) {
-				latest = current = undefined;
-				lastLine = announced = currentLabel = "";
-				if (overlay && overlay.Running()) send("H");
-				changed.Fire();
+				hideHalo();
 				return;
 			}
 			if (!tool) {
@@ -332,25 +453,31 @@ module.exports = plugin.defineWindow((ctx) => {
 			// the overlay only has to be running.
 			if (code && code.tool && !code.target) startOverlay();
 			call.target = code ? code.target
-				: tool === "run_steps" ? Targets.fromRunSteps(input) : Targets.fromArgs(input);
+				: tool === "run_steps" ? Targets.fromRunSteps(input) : Targets.fromArgs(input, tool);
 			if (state.status !== "completed") {
-				if (call.target) setTarget(call.target);
+				if (call.target) setTarget(call.target, call.sessionId);
 				else if (current) send("A");
 				return;
 			}
 		}
 		if (call.done || latest !== call) return;
-		if (state.status === "error") call.done = true;
+		if (state.status === "error") {
+			// The call the halo is following failed or was cancelled: drop the halo now instead
+			// of leaving it on the window until the idle fade.
+			call.done = true;
+			hideHalo();
+			return;
+		}
 		if (state.status !== "completed") return;
 		call.done = true;
 		const target = call.target;
 		const exact = target && target.hwnd > 0 ? undefined :
 			Targets.result(state.metadata) ?? Targets.result(state.content) ?? Targets.result(state.output);
 		if (exact) {
-			setTarget({ ...target, ...exact, app: target?.app || "", window: target?.window || "",
-				pid: exact.pid || target?.pid || 0 });
+			setTarget({ ...target, ...exact, app: target?.app || exact.app || "", window: exact.window || target?.window || "",
+				pid: exact.pid || target?.pid || 0 }, call.sessionId);
 		} else if (target && current !== target) {
-			setTarget(target);
+			setTarget(target, call.sessionId);
 		}
 	}
 
@@ -363,7 +490,9 @@ module.exports = plugin.defineWindow((ctx) => {
 			const data = isTable(event) ? event.data : undefined;
 			const part = isTable(data) ? data.part : undefined;
 			if (isTable(part) && part.type === "tool") {
-				onToolPart(part);
+				const sid = isTable(data) && typeof data.sessionID === "string" ? data.sessionID
+					: isTable(part) && typeof part.sessionID === "string" ? part.sessionID : undefined;
+				onToolPart(part, sid);
 			}
 		});
 	}
@@ -381,21 +510,26 @@ module.exports = plugin.defineWindow((ctx) => {
 		const entry = (event, data) => {
 			const id = isTable(data) && typeof data.id === "string" ? data.id : undefined;
 			if (!id) return undefined;
+			const sessionId = isTable(data) && typeof data.sessionID === "string" ? data.sessionID : "";
 			const key = JSON.stringify([isTable(event) && typeof event.serverId === "string" ? event.serverId : "",
-				typeof data.sessionID === "string" ? data.sessionID : "", id]);
+				sessionId, id]);
 			let call = calls.get(key);
 			if (!call) {
 				if (calls.size >= 256) calls.delete(calls.keys().next().value);
-				call = { key: key, id: id, name: undefined, input: undefined };
+				call = { key: key, id: id, sessionId: sessionId, name: undefined, input: undefined };
 				calls.set(key, call);
+			} else if (sessionId !== "") {
+				call.sessionId = sessionId;
 			}
 			return call;
 		};
 		const feed = (call, status, extra) => {
 			let name = call.name;
 			if (typeof name !== "string" && isTable(call.input) && typeof call.input.code === "string") name = "execute";
-			if (typeof name !== "string") return;
-			onToolPart({ id: call.id, name: name, state: { status: status, input: call.input, ...extra } });
+			// A stop whose input.started was never seen still counts; onToolPart finds any
+			// earlier call by its composite key even while the name is still unknown.
+			if (typeof name !== "string" && isTable(call.input) && call.input.stop === true) name = "computer";
+			onToolPart({ id: call.key, name: name, state: { status: status, input: call.input, ...extra } }, call.sessionId);
 		};
 		const listen = (type, handler) => {
 			server.OnEvent(type, { server: "*" }).Connect((event) => {
@@ -422,11 +556,50 @@ module.exports = plugin.defineWindow((ctx) => {
 		});
 	}
 
+	// A deleted session (or an idle session that ended in error) must not leave the halo drawn
+	// on its window. These events may not exist on every host build, so each subscription is
+	// guarded and a missing one simply never fires.
+	function listenSessionEnd(type, onlyOnError) {
+		try {
+			if (typeof member(server, "OnEvent") !== "function") {
+				return;
+			}
+			const events = server.OnEvent(type, { server: "*" });
+			if (!events || typeof member(events, "Connect") !== "function") {
+				return;
+			}
+			events.Connect((event) => {
+				if (disposed || !settings().enabled) {
+					return;
+				}
+				if (onlyOnError) {
+					let data = isTable(event) ? event.data : undefined;
+					if (isTable(data) && isTable(data.data)) {
+						data = data.data;
+					}
+					if (!isTable(data)) {
+						data = isTable(event) ? event : undefined;
+					}
+					const failed = isTable(data) && (data.error !== undefined && data.error !== null && data.error !== false ||
+						data.status === "error" || data.state === "error" ||
+						(isTable(data.state) && data.state.status === "error"));
+					if (!failed) {
+						return;
+					}
+				}
+				hideHalo();
+			});
+		} catch (e) {}
+	}
+	listenSessionEnd("session.deleted", false);
+	listenSessionEnd("session.idle", true);
+
 	// A colour, timing or motion change restarts the sidecar: its arguments are read at start.
 	prefs.Changed.Connect(() => {
 		if (!settings().enabled) {
 			current = latest = undefined;
 			announced = "";
+			claimOwner(undefined);
 		}
 		stopOverlay();
 	});
@@ -461,6 +634,10 @@ module.exports = plugin.defineWindow((ctx) => {
 		return options;
 	}
 
+	function haloActive() {
+		return current !== undefined && overlay !== undefined && overlay.Running();
+	}
+
 	// One line that answers "is it working?", so nobody has to open a log to find out.
 	function statusText() {
 		changed.Version();
@@ -470,7 +647,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		if (lastError !== undefined) {
 			return t("status.error", { message: lastError });
 		}
-		if (current && overlay && overlay.Running()) {
+		if (haloActive()) {
 			const label = currentLabel !== "" ? currentLabel : t("announce.unknown");
 			return t("status.running", { app: label });
 		}
@@ -478,6 +655,56 @@ module.exports = plugin.defineWindow((ctx) => {
 			return t("status.stopped");
 		}
 		return t("status.waiting");
+	}
+
+	function toggleHalo() {
+		save({ enabled: !settings().enabled });
+	}
+
+	// Composer toolbar chip while the halo is active: the target app/window and a Stop button that
+	// does what two Esc presses do, hiding the halo and writing the proxy's STOP line.
+	function renderToolbar(p) {
+		changed.Version();
+		if (!settings().enabled || !settings().showComposerChip || !haloActive()) {
+			return null;
+		}
+		const compact = isTable(p) && p.compact === true;
+		const full = t("composer.using", { app: currentLabel !== "" ? currentLabel : t("announce.unknown") });
+		const chip = compact
+			? ui.badge({ key: "cua-halo-chip", text: "", icon: "window-cursor", label: full, variant: "accent" })
+			: ui.badge({ key: "cua-halo-chip", text: full, icon: "window-cursor", variant: "accent" });
+		const stop = ui.button({
+			key: "cua-halo-stop",
+			text: t("composer.stop"),
+			icon: "stop",
+			variant: "danger",
+			size: "small",
+			onPress: () => stopHalo(),
+		});
+		return ui.row({ key: "cua-halo-toolbar", gap: 4 }, [chip, stop]);
+	}
+
+	// Titlebar pill showing the global state in every layout; pressing it toggles the halo.
+	// Hidden unless the user opts in, except while the halo is actually driving an app so the
+	// user can always see it is in use and stop it.
+	function titlebarView() {
+		changed.Version();
+		const active = haloActive();
+		if (!settings().showTitlebar && !active) {
+			return null;
+		}
+		if (!settings().enabled) {
+			return { label: t("titlebar.off"), title: t("menu.show"), icon: "window-cursor", pressed: false };
+		}
+		if (active) {
+			return {
+				label: t("titlebar.using", { app: currentLabel !== "" ? currentLabel : t("announce.unknown") }),
+				title: t("titlebar.stopTitle"),
+				icon: "window-cursor",
+				pressed: true,
+			};
+		}
+		return { label: t("titlebar.idle"), title: t("menu.hide"), icon: "window-cursor", pressed: false };
 	}
 
 	ctx.AddSetting({
@@ -542,6 +769,40 @@ module.exports = plugin.defineWindow((ctx) => {
 	});
 
 	ctx.AddSetting({
+		id: "cua-halo-show-titlebar",
+		title: t("setting.showTitlebar"),
+		description: t("setting.showTitlebar.description"),
+		keywords: "cua halo title bar titlebar status computer use",
+		render: (_view) => {
+			return ui.switch({
+				key: "cua-halo-show-titlebar",
+				checked: settings().showTitlebar,
+				label: t("setting.showTitlebar"),
+				onChange: (event) => {
+					save({ showTitlebar: event.checked === true });
+				},
+			});
+		},
+	});
+
+	ctx.AddSetting({
+		id: "cua-halo-composer-chip",
+		title: t("setting.showComposerChip"),
+		description: t("setting.showComposerChip.description"),
+		keywords: "cua halo composer chip toolbar stop computer use",
+		render: (_view) => {
+			return ui.switch({
+				key: "cua-halo-composer-chip",
+				checked: settings().showComposerChip,
+				label: t("setting.showComposerChip"),
+				onChange: (event) => {
+					save({ showComposerChip: event.checked !== false });
+				},
+			});
+		},
+	});
+
+	ctx.AddSetting({
 		id: "cua-halo-palette",
 		title: t("setting.palette"),
 		description: t("setting.palette.description"),
@@ -575,13 +836,67 @@ module.exports = plugin.defineWindow((ctx) => {
 		},
 	});
 
+	try {
+		if (typeof ctx.AddSlot === "function") {
+			ctx.AddSlot({
+				id: "cua-halo-toolbar",
+				at: "composer.toolbar",
+				order: 50,
+				render: (_view, p) => renderToolbar(p),
+			});
+		}
+	} catch (e) {}
+
+	try {
+		if (typeof ctx.AddTitlebarItem === "function") {
+			ctx.AddTitlebarItem({
+				id: "cua-halo-titlebar",
+				alwaysInTitlebar: true,
+				show: () => titlebarView(),
+				// While it drives an app a click stops it, like the composer's Stop; otherwise it shows or hides the halo.
+				run: () => (haloActive() ? stopHalo() : toggleHalo()),
+			});
+		}
+	} catch (e) {}
+
+	try {
+		if (typeof ctx.AddMenuItem === "function") {
+			// One entry for each state, so the menu says what a click will do.
+			ctx.AddMenuItem({
+				menu: "composer.add",
+				id: "cua-halo-composer-stop",
+				title: t("menu.stop"),
+				order: 99,
+				icon: "stop",
+				when: () => haloActive(),
+				run: () => stopHalo(),
+			});
+			ctx.AddMenuItem({
+				menu: "composer.add",
+				id: "cua-halo-composer-toggle",
+				title: t("menu.hide"),
+				order: 100,
+				icon: "outline-eye-slash",
+				when: () => settings().enabled === true,
+				run: () => toggleHalo(),
+			});
+			ctx.AddMenuItem({
+				menu: "composer.add",
+				id: "cua-halo-composer-show",
+				title: t("menu.show"),
+				order: 100,
+				icon: "window-cursor",
+				when: () => settings().enabled !== true,
+				run: () => toggleHalo(),
+			});
+		}
+	} catch (e) {}
+
 	ctx.AddCommand({
 		id: "cua-halo-toggle",
 		title: t("command.toggle"),
 		description: t("command.toggle.description"),
 		keywords: "cua halo overlay window agent",
-		run: () => {
-			save({ enabled: !settings().enabled });
-		},
+		run: () => toggleHalo(),
 	});
 });

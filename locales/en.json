@@ -7,6 +7,10 @@
   "setting.enabled.description": "Show it around the window an agent is touching through cua-driver.",
   "setting.label": "Show the label",
   "setting.label.description": "A small tag on the halo that says opencode is using this window.",
+  "setting.showTitlebar": "Show status in the title bar",
+  "setting.showTitlebar.description": "Show the Computer use status pill in the title bar. While computer use is driving an app, it stays visible so you can stop it.",
+  "setting.showComposerChip": "Show the computer use chip in the composer while it runs",
+  "setting.showComposerChip.description": "Show the target app and Stop button in the composer toolbar while computer use is active.",
   "setting.palette": "Colour",
   "setting.palette.description": "The gradient the halo runs along the window edge.",
   "setting.idle": "Fade after",
@@ -25,6 +29,15 @@
   "announce.target": "Agent is now in {{app}}",
   "announce.pid": "process {{pid}}",
   "announce.unknown": "another window",
-  "command.toggle": "Toggle the cua halo",
-  "command.toggle.description": "Turn the halo around the window the agent is driving on or off."
+  "command.toggle": "Show or hide the computer use halo",
+  "command.toggle.description": "Turn the halo around the window the agent is driving on or off.",
+  "composer.using": "Using {{app}}",
+  "composer.stop": "Stop",
+  "titlebar.off": "Computer use: off",
+  "titlebar.idle": "Computer use: ready",
+  "titlebar.using": "Computer use: {{app}}",
+  "menu.stop": "Stop computer use",
+  "menu.hide": "Hide the computer use halo",
+  "menu.show": "Show the computer use halo",
+  "titlebar.stopTitle": "Stop computer use"
 }
