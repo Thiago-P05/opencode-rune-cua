@@ -201,7 +201,7 @@ client's `_meta` envelope.
 OpenCode's skills folder:
 
 ```powershell
-New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\computer-use" -Target "<repo>\opencode-rune-cua\skill\computer-use"
+New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\computer-use" -Target "<plugin folder>\skill\computer-use"
 ```
 
 The loop is:

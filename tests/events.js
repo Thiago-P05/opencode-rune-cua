@@ -25,7 +25,7 @@ const services = {
 	Store: { Value: () => ({
 		Get: () => storeState,
 		Set: value => { storeState = value; },
-		Changed: signal,
+		Changed: signal, Version: () => 0,
 	}) },
 	I18n: { T: key => key },
 	Sessions: { SetOwner: (sessionId, spec) => { owners.push([sessionId, spec]); } },
@@ -40,9 +40,18 @@ const services = {
 			Exited: { Connect: fn => exits.push(fn) } };
 	} },
 };
+let page = null;
+let controls = {};
+// The control of one row of the settings page, from a fresh render.
+const control = id => {
+	controls = {};
+	page.render({});
+	return controls[id].props;
+};
 const context = {
 	GetService: name => services[name], CreateSignal: () => signal, Disposing: signal,
 	AddSetting: spec => { settings[spec.id] = spec; },
+	AddSettingsPage: spec => { page = spec; },
 	AddCommand: spec => { commands[spec.id] = spec; },
 	AddSlot: spec => { slots[spec.at] = spec; },
 	AddMenuItem: spec => { menus.push(spec); },
@@ -57,6 +66,12 @@ const ui = {
 	text: (content, props) => ({ type: "text", content, props }),
 	switch: props => ({ type: "switch", props }),
 	select: props => ({ type: "select", props }),
+	col: (props, children) => ({ type: "col", props, children }),
+	settingsList: (props, children) => ({ type: "settingsList", props, children }),
+	settingsRow: (props, child) => {
+		controls[props.id] = child;
+		return { type: "settingsRow", props, child };
+	},
 };
 vm.runInNewContext(fs.readFileSync(require.resolve("../init"), "utf8"), {
 	module: {}, require: name => {
@@ -230,16 +245,16 @@ assert.deepEqual(lines, ["T\t0\t21080", "A"]);
 // Contract 1.22 UI: composer toolbar chip/Stop, titlebar state, composer "+" menu, owner badge.
 (async () => {
 	// The titlebar pill is hidden by default when idle, shown while the halo drives an app,
-	// and shown in every state once the "Show status in the title bar" setting is on.
-	assert.ok(settings["cua-halo-show-titlebar"]);
-	assert.ok(settings["cua-halo-composer-chip"]);
+	// and shown in every state once "Status in the title bar" is set to Always.
+	assert.equal(control("titlebar").value, "active");
+	assert.ok(control("composer"));
 	emit({ type: "tool", id: "tb-hide", tool: "cua_end_session", state: { status: "running", input: {} } });
 	assert.equal(titlebar.show(), null);
-	settings["cua-halo-show-titlebar"].render({}).props.onChange({ checked: true });
-	assert.equal(storeState.showTitlebar, true);
+	control("titlebar").onChange({ value: "always" });
+	assert.equal(storeState.titlebar, "always");
 	assert.equal(titlebar.show().label, "titlebar.idle");
-	settings["cua-halo-show-titlebar"].render({}).props.onChange({ checked: false });
-	assert.equal(storeState.showTitlebar, false);
+	control("titlebar").onChange({ value: "active" });
+	assert.equal(storeState.titlebar, "active");
 	assert.equal(titlebar.show(), null);
 	owners.length = 0;
 	lines.length = 0;
@@ -287,7 +302,7 @@ assert.deepEqual(lines, ["T\t0\t21080", "A"]);
 	assert.ok(titlebar);
 	assert.equal(titlebar.id, "cua-halo-titlebar");
 	assert.equal(titlebar.alwaysInTitlebar, true);
-	assert.equal(storeState.showTitlebar, false);
+	assert.equal(storeState.titlebar, "active");
 	assert.equal(titlebar.show().pressed, true);
 	assert.equal(titlebar.show().label, "titlebar.using");
 	// A click while it drives an app stops it (like the composer's Stop) instead of turning the halo off.
@@ -309,7 +324,7 @@ assert.deepEqual(lines, ["T\t0\t21080", "A"]);
 	assert.equal(titlebar.show().pressed, true);
 	assert.equal(typeof commands["cua-halo-toggle"].run, "function");
 	// The composer chip setting hides the slot while active and restores it when turned on.
-	const chip = () => settings["cua-halo-composer-chip"].render({}).props;
+	const chip = () => control("composer");
 	assert.equal(chip().checked, true);
 	chip().onChange({ checked: false });
 	assert.equal(slots["composer.toolbar"].render({}, { compact: false }), null);
@@ -317,7 +332,7 @@ assert.deepEqual(lines, ["T\t0\t21080", "A"]);
 	assert.ok(slots["composer.toolbar"].render({}, { compact: false }));
 	emit({ type: "tool", id: "tb-end", tool: "cua_end_session", state: { status: "running", input: {} } });
 	assert.equal(titlebar.show(), null);
-	settings["cua-halo-show-titlebar"].render({}).props.onChange({ checked: true });
+	control("titlebar").onChange({ value: "always" });
 	assert.equal(titlebar.show().label, "titlebar.idle");
 	console.log("Halo event checks passed");
 })().catch(err => {
