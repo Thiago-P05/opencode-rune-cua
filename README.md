@@ -103,22 +103,24 @@ Explicit cursor settings and reduced motion take priority.
 
 ## Settings
 
-| Setting | |
-| --- | --- |
-| Status | What the halo is doing right now: off, waiting, drawing around *X*, stopped, or why it failed. |
-| cua-driver | Copies `cua-driver mcp`, the command the MCP server needs. |
-| Draw the halo | Turns the drawing off without disabling the plugin. |
-| Show the label | A small tag near the top edge of the halo that says *opencode is using this window*. On by default. |
-| Show status in the title bar | Shows the **Computer use** status pill in the title bar. Off by default; while computer use is actively driving an app the pill still appears so you can stop it. |
-| Show the computer use chip in the composer while it runs | Shows the composer toolbar chip and **Stop** button while computer use is active. On by default. |
-| Colour | Iris (violet to cyan), Ember, Mint or Rose. |
-| Fade after | 5, 10, 20, 45 or 90 seconds after the agent's last action. |
+The plugin has its own page, **Settings → Computer use**, in three sections.
+
+| Section | Setting | |
+| --- | --- | --- |
+| Status | Status | What the halo is doing right now: off, waiting, drawing around *X*, stopped, or why it failed. |
+| Status | cua-driver | Copies `cua-driver mcp`, the command the MCP server needs. |
+| Halo | Draw the halo | Turns the drawing off without disabling the plugin. |
+| Halo | Show the label | A small tag near the top edge of the halo that says *opencode is using this window*. On by default. |
+| Halo | Colour | Iris (violet to cyan), Ember, Mint or Rose. |
+| Halo | Fade after | 5, 10, 20, 45 or 90 seconds after the agent's last action. |
+| Controls | Status in the title bar | **Always**, **While driving an app** (the default: the pill shows only while you might want to stop it) or **Never**. With Never, stop with the composer's **Stop** or Esc twice. |
+| Controls | Show the computer use chip in the composer while it runs | Shows the composer toolbar chip and **Stop** button while computer use is active. On by default. |
 
 There is also a **Toggle Computer use** command in the palette and a toggle item in the composer's
 **+** menu. While the halo is active, a chip in the composer toolbar reads *Using X* (or shows just
 the icon when the composer is compact) beside a **Stop** button; a pill at the end of the titlebar
 shows the computer use state ("Computer use: ready", "Computer use: off" or "Computer use: X") in
-every layout and toggles it on click. The session driving the halo is marked with a `cua` badge.
+every layout, as its setting allows, and toggles it on click. The session driving the halo is marked with a `cua` badge.
 
 **Stop** behaves like pressing Esc twice: it hides the halo and appends a `STOP` line (unix
 milliseconds) to `control.txt` next to `feed.txt`, so the proxy rejects the next tool call.
@@ -174,15 +176,43 @@ Three touches of feedback, in the spirit of showing — not just saying — wher
   `STOP` line (unix milliseconds) to `control.txt` next to `feed.txt` and hide the halo. The
   composer toolbar's **Stop** button writes the same line. The proxy then answers the next tool
   call itself, without forwarding it, with an error telling the agent to stop now and not retry; a
-  `STOP` older than 15 s no longer rejects anything.
-- **The user wins.** While the halo is visible, moving the real mouse writes rate-limited `PAUSE`
-  lines (at most one every 250 ms) to the same file. Before forwarding a tool call, the proxy waits
-  until 1.2 s have passed without a new `PAUSE` (20 s at most) and then forwards as usual, so taking
-  the mouse back pauses the agent instead of fighting it.
+  `STOP` older than 15 s no longer rejects anything. A batch that is already running is cut short
+  too: the proxy watches `control.txt` while a call is out and sends the driver
+  `computer({"stop": true})` within about 100 ms, so the remaining actions of a 12-action batch
+  never run. The proxy keeps the driver's reply to its own stop away from the client.
+- **Mouse yield (opt-in).** While the halo is visible, moving the real mouse writes rate-limited
+  `PAUSE` lines (at most one every 250 ms) to the same file. With `CUA_HALO_YIELD=1`, the proxy
+  holds each tool call until 1.2 s have passed without a new `PAUSE` (20 s at most). It is off by
+  default: the packed surface delivers input in the background, so the user's mouse doesn't fight
+  the agent, and holding calls while the user watched added 3–4.5 s to each batch.
 
 Both hooks live in the overlay, ignore injected (synthetic) input, and only act while the halo is
-visible. Turn them off with `--no-esc-stop` or `CUA_HALO_ESC_STOP=0` (Esc) and `CUA_HALO_YIELD=0`
-(mouse yield, in both the overlay hook and the proxy wait).
+visible. Turn off the Esc hook with `--no-esc-stop` or `CUA_HALO_ESC_STOP=0`. `CUA_HALO_YIELD=0`
+turns off the overlay's mouse hook too.
+
+The proxy follows the MCP revision the client speaks. Rune's `auto` negotiation probes for
+2026-07-28, which cua-driver 0.78 accepts, and that revision rejects a result without `resultType`.
+So the answers the proxy writes itself carry `resultType: "complete"`, and its own requests reuse the
+client's `_meta` envelope.
+
+## Agent skill
+
+`skill/computer-use/SKILL.md` teaches the agent the fast loop on the packed surface. Link it into
+OpenCode's skills folder:
+
+```powershell
+New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\computer-use" -Target "<repo>\opencode-rune-cua\skill\computer-use"
+```
+
+The loop is:
+- `apps`, then a single observation with `wait_for: "window"` (a fresh window often moves while it places itself).
+- Batches of 2–6 actions addressed by exact name.
+- An `expect` step to verify inside the same call.
+- One retry with the returned view when the window moved.
+- `computer({"stop": true})` at the end.
+
+Measured through the proxy on Windows with driver 0.78: 7×8 with `expect` in 366 ms, and nine named
+clicks plus `expect` in 505 ms.
 
 ## Debugging
 
@@ -196,7 +226,7 @@ visible. Turn them off with `--no-esc-stop` or `CUA_HALO_ESC_STOP=0` (Esc) and `
 | `--label <text>` or `CUA_HALO_TEXT` | The text of the tag (default `opencode is using this window`). An empty `CUA_HALO_TEXT` removes it. |
 | `--no-label` | No tag. The plugin passes it when *Show the label* is off. |
 | `--no-esc-stop` or `CUA_HALO_ESC_STOP=0` | Turns off the Esc-twice hook (the proxy also ignores `STOP` lines when this is set for its process). |
-| `CUA_HALO_YIELD=0` | Turns off the mouse-move yield in both the overlay hook and the proxy wait. |
+| `CUA_HALO_YIELD=1` | Turns on the proxy's mouse-move wait (off by default). `CUA_HALO_YIELD=0` also turns off the overlay's mouse hook. |
 
 The tag is drawn into the same bitmap as the halo, so it is excluded from screen capture too. To
 show it in a demo or a screenshot, start the overlay with `--capture 1` (or `CUA_HALO_CAPTURE=1`).

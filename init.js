@@ -29,6 +29,7 @@ const PALETTES = [
 ];
 
 const IDLE_SECONDS = [5, 10, 20, 45, 90];
+const TITLEBAR_MODES = ["always", "active", "never"];
 const DEFAULT_IDLE = 20;
 
 function paletteOf(name) {
@@ -81,7 +82,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		idleSeconds: DEFAULT_IDLE,
 		palette: "iris",
 		label: true,
-		showTitlebar: false,
+		titlebar: "active",
 		showComposerChip: true,
 	});
 	let disposed = false;
@@ -117,9 +118,18 @@ module.exports = plugin.defineWindow((ctx) => {
 			idleSeconds: tonumber(value.idleSeconds) ?? DEFAULT_IDLE,
 			palette: typeof value.palette === "string" ? value.palette : "iris",
 			label: value.label !== false,
-			showTitlebar: value.showTitlebar === true,
+			titlebar: titlebarMode(value),
 			showComposerChip: value.showComposerChip !== false,
 		};
+	}
+
+	// When the titlebar pill shows: "always", "active" (only while it drives an app) or "never".
+	// Older versions stored a `showTitlebar` switch, where off still meant "while it drives an app".
+	function titlebarMode(value) {
+		if (TITLEBAR_MODES.includes(value.titlebar)) {
+			return value.titlebar;
+		}
+		return value.showTitlebar === true ? "always" : "active";
 	}
 
 	function save(patch) {
@@ -685,12 +695,13 @@ module.exports = plugin.defineWindow((ctx) => {
 	}
 
 	// Titlebar pill showing the global state in every layout; pressing it toggles the halo.
-	// Hidden unless the user opts in, except while the halo is actually driving an app so the
-	// user can always see it is in use and stop it.
+	// "active" (the default) shows it only while the halo drives an app, so the user can see it is
+	// in use and stop it; "always" keeps it; "never" hides it, leaving the composer Stop and Esc.
 	function titlebarView() {
 		changed.Version();
+		const mode = settings().titlebar;
 		const active = haloActive();
-		if (!settings().showTitlebar && !active) {
+		if (mode === "never" || (mode === "active" && !active)) {
 			return null;
 		}
 		if (!settings().enabled) {
@@ -707,132 +718,124 @@ module.exports = plugin.defineWindow((ctx) => {
 		return { label: t("titlebar.idle"), title: t("menu.hide"), icon: "window-cursor", pressed: false };
 	}
 
-	ctx.AddSetting({
-		id: "cua-halo-status",
-		title: t("setting.status"),
-		description: t("setting.status.description"),
-		keywords: "cua halo status overlay running working",
-		render: (_view) => {
-			return ui.text(statusText(), { size: 12, color: "text-weak", truncate: true });
-		},
-	});
+	// Settings → Computer use: its own page in the app's Settings, not the Extensions list.
+	function settingsRows() {
+		const s = settings();
+		const status = [
+			ui.settingsRow(
+				{ id: "status", title: t("setting.status"), description: t("setting.status.description") },
+				ui.text(statusText(), { size: 12, color: "text-weak", truncate: true }),
+			),
+			ui.settingsRow(
+				{ id: "connect", title: t("setting.connect"), description: t("setting.connect.description") },
+				ui.button({
+					key: "cua-halo-connect",
+					text: t("action.copyCommand"),
+					variant: "outline",
+					onPress: () => {
+						system.CopyText(MCP_COMMAND);
+					},
+				}),
+			),
+		];
+		const halo = [
+			ui.settingsRow(
+				{ id: "enabled", title: t("setting.enabled"), description: t("setting.enabled.description") },
+				ui.switch({
+					key: "cua-halo-enabled",
+					checked: s.enabled,
+					label: t("setting.enabled"),
+					onChange: (event) => {
+						save({ enabled: event.checked === true });
+					},
+				}),
+			),
+			ui.settingsRow(
+				{ id: "label", title: t("setting.label"), description: t("setting.label.description") },
+				ui.switch({
+					key: "cua-halo-label",
+					checked: s.label,
+					label: t("setting.label"),
+					onChange: (event) => {
+						save({ label: event.checked === true });
+					},
+				}),
+			),
+			ui.settingsRow(
+				{ id: "palette", title: t("setting.palette"), description: t("setting.palette.description") },
+				ui.select({
+					key: "cua-halo-palette",
+					value: s.palette,
+					options: paletteOptions(),
+					onChange: (event) => {
+						save({ palette: event.value });
+					},
+				}),
+			),
+			ui.settingsRow(
+				{ id: "idle", title: t("setting.idle"), description: t("setting.idle.description") },
+				ui.select({
+					key: "cua-halo-idle",
+					value: String(s.idleSeconds),
+					options: idleOptions(),
+					onChange: (event) => {
+						save({ idleSeconds: tonumber(event.value) ?? DEFAULT_IDLE });
+					},
+				}),
+			),
+		];
+		const controls = [
+			ui.settingsRow(
+				{ id: "titlebar", title: t("setting.titlebar"), description: t("setting.titlebar.description") },
+				ui.select({
+					key: "cua-halo-titlebar",
+					value: s.titlebar,
+					options: TITLEBAR_MODES.map((mode) => ({ value: mode, label: t("titlebar.mode." + mode) })),
+					onChange: (event) => {
+						if (TITLEBAR_MODES.includes(event.value)) {
+							save({ titlebar: event.value });
+						}
+					},
+				}),
+			),
+			ui.settingsRow(
+				{ id: "composer", title: t("setting.showComposerChip"), description: t("setting.showComposerChip.description") },
+				ui.switch({
+					key: "cua-halo-composer-chip",
+					checked: s.showComposerChip,
+					label: t("setting.showComposerChip"),
+					onChange: (event) => {
+						save({ showComposerChip: event.checked !== false });
+					},
+				}),
+			),
+		];
+		return ui.col({ w: "full", gap: 16 }, [
+			ui.settingsList({ title: t("section.status") }, status),
+			ui.settingsList({ title: t("section.halo") }, halo),
+			ui.settingsList({ title: t("section.controls") }, controls),
+		]);
+	}
 
-	ctx.AddSetting({
-		id: "cua-halo-connect",
-		title: t("setting.connect"),
-		description: t("setting.connect.description"),
-		keywords: "cua driver mcp connect install",
+	ctx.AddSettingsPage({
+		id: "computer-use",
+		title: t("page.title"),
+		description: t("page.description"),
+		icon: "window-cursor",
+		entries: [
+			{ id: "status", title: t("setting.status") },
+			{ id: "connect", title: t("setting.connect") },
+			{ id: "enabled", title: t("setting.enabled") },
+			{ id: "label", title: t("setting.label") },
+			{ id: "palette", title: t("setting.palette") },
+			{ id: "idle", title: t("setting.idle") },
+			{ id: "titlebar", title: t("setting.titlebar") },
+			{ id: "composer", title: t("setting.showComposerChip") },
+		],
 		render: (_view) => {
-			return ui.button({
-				key: "cua-halo-connect",
-				text: t("action.copyCommand"),
-				variant: "outline",
-				onPress: () => {
-					system.CopyText(MCP_COMMAND);
-				},
-			});
-		},
-	});
-
-	ctx.AddSetting({
-		id: "cua-halo-enabled",
-		title: t("setting.enabled"),
-		description: t("setting.enabled.description"),
-		keywords: "cua halo overlay window agent",
-		render: (_view) => {
-			return ui.switch({
-				key: "cua-halo-enabled",
-				checked: settings().enabled,
-				label: t("setting.enabled"),
-				onChange: (event) => {
-					save({ enabled: event.checked === true });
-				},
-			});
-		},
-	});
-
-	ctx.AddSetting({
-		id: "cua-halo-label",
-		title: t("setting.label"),
-		description: t("setting.label.description"),
-		keywords: "cua halo label text tag caption using this computer",
-		render: (_view) => {
-			return ui.switch({
-				key: "cua-halo-label",
-				checked: settings().label,
-				label: t("setting.label"),
-				onChange: (event) => {
-					save({ label: event.checked === true });
-				},
-			});
-		},
-	});
-
-	ctx.AddSetting({
-		id: "cua-halo-show-titlebar",
-		title: t("setting.showTitlebar"),
-		description: t("setting.showTitlebar.description"),
-		keywords: "cua halo title bar titlebar status computer use",
-		render: (_view) => {
-			return ui.switch({
-				key: "cua-halo-show-titlebar",
-				checked: settings().showTitlebar,
-				label: t("setting.showTitlebar"),
-				onChange: (event) => {
-					save({ showTitlebar: event.checked === true });
-				},
-			});
-		},
-	});
-
-	ctx.AddSetting({
-		id: "cua-halo-composer-chip",
-		title: t("setting.showComposerChip"),
-		description: t("setting.showComposerChip.description"),
-		keywords: "cua halo composer chip toolbar stop computer use",
-		render: (_view) => {
-			return ui.switch({
-				key: "cua-halo-composer-chip",
-				checked: settings().showComposerChip,
-				label: t("setting.showComposerChip"),
-				onChange: (event) => {
-					save({ showComposerChip: event.checked !== false });
-				},
-			});
-		},
-	});
-
-	ctx.AddSetting({
-		id: "cua-halo-palette",
-		title: t("setting.palette"),
-		description: t("setting.palette.description"),
-		keywords: "cua halo color colour gradient",
-		render: (_view) => {
-			return ui.select({
-				key: "cua-halo-palette",
-				value: settings().palette,
-				options: paletteOptions(),
-				onChange: (event) => {
-					save({ palette: event.value });
-				},
-			});
-		},
-	});
-
-	ctx.AddSetting({
-		id: "cua-halo-idle",
-		title: t("setting.idle"),
-		description: t("setting.idle.description"),
-		keywords: "cua halo fade idle timeout",
-		render: (_view) => {
-			return ui.select({
-				key: "cua-halo-idle",
-				value: String(settings().idleSeconds),
-				options: idleOptions(),
-				onChange: (event) => {
-					save({ idleSeconds: tonumber(event.value) ?? DEFAULT_IDLE });
-				},
-			});
+			// Status reads `changed`, the rest reads the stored prefs.
+			prefs.Version();
+			return settingsRows();
 		},
 	});
 

@@ -343,13 +343,76 @@ test('a fresh STOP is answered here and never forwarded; an old STOP expires', a
   assert.ok(lines.includes('H'));
 });
 
-test('a fresh PAUSE delays forwarding until the user settles; an old one does not', async t => {
+test('a STOP answer carries resultType once the client speaks MCP 2026-07-28', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-modern-'));
+  const feedFile = join(dir, 'feed.txt');
+  const controlFile = join(dir, 'control.txt');
+  t.after(() => { try { unlinkSync(feedFile); unlinkSync(controlFile); } catch {} rmdirSync(dir); });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+  writeFileSync(controlFile, 'STOP\t' + Date.now() + '\n');
+  f.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'computer', arguments: {}, _meta: meta } }) + '\n');
+  const stopped = JSON.parse(await f.read());
+  assert.equal(stopped.id, 3);
+  assert.equal(stopped.result.resultType, 'complete');
+  assert.equal(stopped.result.isError, true);
+  await f.close();
+});
+
+test('a STOP during a running batch sends the driver computer({stop:true}) and hides its reply', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-cancel-'));
+  const feedFile = join(dir, 'feed.txt');
+  const controlFile = join(dir, 'control.txt');
+  const driverFile = join(dir, 'mcp');
+  t.after(() => { for (const p of [feedFile, controlFile, driverFile]) { try { unlinkSync(p); } catch {} } rmdirSync(dir); });
+  // A driver that holds a computer batch until it is told to stop, then answers both calls.
+  writeFileSync(driverFile, `
+    let held;
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const msg = JSON.parse(line);
+      if (msg.params?.arguments?.stop === true) {
+        console.log(JSON.stringify({jsonrpc:'2.0',id:held,result:{content:[{type:'text',text:'Stopped before action 2.'}]}}));
+        console.log(JSON.stringify({jsonrpc:'2.0',id:msg.id,result:{content:[{type:'text',text:'Stopped.'}],stopMeta:msg.params._meta}}));
+      } else held = msg.id;
+    });
+  `);
+  writeFileSync(controlFile, '');
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' }, dir);
+  f.write(JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'computer', arguments: { view: 2, actions: [{ click: { row: 1 } }, { click: { row: 2 } }] } } }) + '\n');
+  await new Promise((r) => setTimeout(r, 300));
+  const started = Date.now();
+  appendFileSync(controlFile, 'STOP\t' + Date.now() + '\n');
+  const reply = JSON.parse(await f.read());
+  assert.equal(reply.id, 9);
+  assert.match(reply.result.content[0].text, /Stopped before action 2/);
+  assert.ok(Date.now() - started < 1000, 'the running batch was cancelled within a second');
+  await f.close(); // the proxy's own stop reply never reached the client: close() would see it otherwise
+});
+
+test('the mouse yield is opt-in: by default a fresh PAUSE does not delay', async t => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'halo-noyield-'));
+  const feedFile = join(dir, 'feed.txt');
+  const controlFile = join(dir, 'control.txt');
+  t.after(() => { try { unlinkSync(feedFile); unlinkSync(controlFile); } catch {} rmdirSync(dir); });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  writeFileSync(controlFile, 'PAUSE\t' + Date.now() + '\n');
+  const started = Date.now();
+  f.write(JSON.stringify({ id: 1, method: 'tools/call', params: { name: 'computer', arguments: { view: 1 } } }) + '\n');
+  await f.read();
+  assert.ok(Date.now() - started < 500, 'a PAUSE must not hold calls unless CUA_HALO_YIELD=1');
+  await f.close();
+});
+
+test('with CUA_HALO_YIELD=1 a fresh PAUSE delays forwarding until the user settles; an old one does not', async t => {
   if (process.platform !== 'win32') return;
   const dir = mkdtempSync(join(tmpdir(), 'halo-pause-'));
   const feedFile = join(dir, 'feed.txt');
   const controlFile = join(dir, 'control.txt');
   t.after(() => { try { unlinkSync(feedFile); unlinkSync(controlFile); } catch {} rmdirSync(dir); });
-  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0' });
+  const f = fixture(t, { CUA_HALO_FEED: feedFile, CUA_HALO: '1', CUA_TURBO: '0', CUA_HALO_YIELD: '1' });
   const call = (id) => f.write(JSON.stringify({ id, method: 'tools/call', params: { name: 'computer', arguments: { view: 1 } } }) + '\n');
   writeFileSync(controlFile, 'PAUSE\t' + (Date.now() - 5000) + '\n');
   let started = Date.now();

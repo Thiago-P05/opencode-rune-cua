@@ -134,7 +134,10 @@ function readControl() {
   return out;
 }
 const escStopOff = process.env.CUA_HALO_ESC_STOP === '0';
-const yieldOff = process.env.CUA_HALO_YIELD === '0';
+// The packed surface delivers input in the background (UIA invoke, posted messages), so the user's own mouse never
+// fights the agent's. Holding every call while the user moves the mouse only made the agent wait: in a live demo
+// it added 3-4.5 s to each batch while the user watched. The yield is now opt-in for foreground-only setups.
+const yieldOff = process.env.CUA_HALO_YIELD !== '1';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Decide a tools/call's fate before it is forwarded: 'stop' when a fresh STOP is waiting, or
 // 'go' once no PAUSE is younger than 1200 ms (waiting at most 20 s for the user to settle).
@@ -156,6 +159,19 @@ async function gateToolsCall(msg) {
   }
   return 'go';
 }
+// MCP revision 2026-07-28 (Rune's "auto" negotiation probes for it, and cua-driver 0.78 accepts it) rejects any
+// result without resultType and any request without the per-request _meta envelope. The proxy answers and sends a
+// few messages of its own, so it follows whichever revision the client speaks.
+let modern = false;
+let requestMeta = null; // the client's latest request _meta, reused for the proxy's own requests
+function noteProtocol(line, msg) {
+  if (!modern && line.includes('2026-07-28')) modern = true;
+  const meta = msg?.params?._meta;
+  if (meta && typeof meta === 'object' && meta['io.modelcontextprotocol/protocolVersion']) requestMeta = meta;
+}
+function toolResult(result) {
+  return modern ? { ...result, resultType: 'complete' } : result;
+}
 function rejectStopped(id) {
   pendingId = undefined;
   lastFeed = '';
@@ -163,8 +179,36 @@ function rejectStopped(id) {
   feed('H');
   const text = 'The user stopped the task by pressing Esc twice. Stop now, do not retry, and wait for the user.';
   try {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: id, result: { isError: true, content: [{ type: 'text', text: text }] } }) + '\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: id, result: toolResult({ isError: true, content: [{ type: 'text', text: text }] }) }) + '\n');
   } catch { /* the client is gone */ }
+}
+
+// A STOP must also end the batch that is already running, not only refuse the next call: up to 12 actions can be in
+// flight. Watch control.txt while a computer call is out and send the driver computer({stop:true}) the moment a new
+// STOP lands; the driver drops the remaining actions and answers the running call itself. The proxy swallows the
+// reply to its own request.
+let packedSurface = false;
+let lastStopSeen = 0;
+const internalIds = new Set();
+function cancelInFlight() {
+  if (!packedSurface || driver.exitCode !== null) return;
+  const id = 'cua-halo-stop-' + randomUUID();
+  internalIds.add(id);
+  const params = { name: 'computer', arguments: { stop: true } };
+  if (modern && requestMeta) params._meta = requestMeta;
+  try { driver.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: id, method: 'tools/call', params: params }) + '\n'); } catch { /* driver gone */ }
+  log('STOP: sent computer({stop:true}) for the running batch');
+}
+if (haloFeed && !escStopOff) {
+  lastStopSeen = readControl().stop;
+  setInterval(() => {
+    if (!inflight.size) return;
+    const stop = readControl().stop;
+    if (stop > lastStopSeen) {
+      lastStopSeen = stop;
+      if (Date.now() - stop <= 15000) cancelInFlight();
+    }
+  }, 100).unref();
 }
 
 // ------------------------------------------------------------ click marks
@@ -339,10 +383,14 @@ let supportsMotion = false;
 let implicitStarted = false;
 let internalId;
 async function request(line) {
+  if (!modern && line.includes('2026-07-28')) modern = true;
   if (haloFeed && line.includes('"tools/call"')) {
     let msg = null;
     try { msg = JSON.parse(line); } catch { /* not JSON */ }
     if (msg) {
+      noteProtocol(line, msg);
+      const name = msg.params?.name;
+      if (typeof name === 'string' && (targets.named(name, 'computer') || targets.named(name, 'apps'))) packedSurface = true;
       // Skydive gates run before anything is observed or forwarded: a stopped call is
       // answered here and never reaches the driver; a paused-for user delays forwarding
       // (and with it the C marks, which observeRequest writes) until they settle.
@@ -415,6 +463,12 @@ function compactSchema(node, depth = 0) {
 }
 
 function response(line) {
+  if (internalIds.size && line.includes('cua-halo-stop-')) {
+    try {
+      const msg = JSON.parse(line);
+      if (!msg.method && internalIds.delete(msg.id)) return null; // the proxy's own stop: the client never asked
+    } catch { /* not JSON */ }
+  }
   if (haloFeed && (pendingId !== undefined || inflight.size)) {
     try { observeResponse(JSON.parse(line)); } catch { /* not JSON */ }
   }

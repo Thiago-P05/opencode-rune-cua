@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.9.0 - 2026-12-21
+
+### Changed
+
+- **Own Settings page.** The settings moved out of the Extensions list into **Settings → Computer use**,
+  grouped as Status, Halo and Controls, and found by Settings search.
+- **Title bar pill: Always, While driving an app or Never.** The switch that could not hide the pill
+  while an app was driven is now a choice. The old switch carries over: on is Always, off is While
+  driving an app.
+
+### Added
+
+- Tests for the Settings page and the pill's modes (`tests/settings.test.mjs`).
+
+## 0.8.0 - 2026-12-19
+
+Real-time computer use with cua-driver 0.78.
+
+### Fixed
+
+- **Stop no longer breaks the session on MCP 2026-07-28.** Rune's `auto` negotiation speaks
+  2026-07-28 with cua-driver 0.78, and that revision rejects any result without `resultType`. The
+  proxy's own "user stopped the task" answer lacked it, so every call after Esc-Esc failed with
+  "missing required resultType". The proxy now follows the client's revision: its answers carry
+  `resultType: "complete"`, and its own requests reuse the client's `_meta` envelope.
+
+### Changed
+
+- **Stop cancels the running batch.** While a call is out, the proxy watches `control.txt` and sends
+  the driver `computer({"stop": true})` within about 100 ms of a new `STOP`. The rest of the batch
+  never runs: in a live test the batch ended 30 ms after Esc, where it would otherwise have run for
+  1.6 s. The driver's reply to the proxy's own stop never reaches the client.
+- **The mouse yield is opt-in (`CUA_HALO_YIELD=1`).** The packed surface delivers input in the
+  background, so the user's mouse doesn't fight the agent. Holding every call while the user moved
+  the mouse cost 3–4.5 s per batch in a live demo. A 9-click batch took 4.5 s then; it now takes
+  0.5 s.
+
+### Added
+
+- **`skill/computer-use`.** An agent skill for the fast loop:
+  - `apps`, then a single observation with `wait_for: "window"`.
+  - Batches addressed by exact name, verified with `expect` in the same call.
+  - One retry with the returned view when the window moved.
+  - `computer({"stop": true})` at the end.
+- Tests for `resultType` on stop answers, cancelling a running batch, and the opt-in yield.
+
 ## 0.7.2 - 2026-12-18
 
 ### Changed
