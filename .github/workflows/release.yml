@@ -38,6 +38,13 @@ jobs:
           # Everything tracked, for reading or building.
           git archive --format=zip --output 'opencode-rune-cua-source.zip' HEAD
 
+      - name: Release notes from the changelog
+        shell: bash
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v v="$ver" '{sub(/\r$/,"")} /^## /{on = ($2 == v || $2 == "[" v "]"); next} on' CHANGELOG.md > notes.md
+          grep -q . notes.md || { echo "CHANGELOG.md has no section for $ver"; exit 1; }
+
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
@@ -45,4 +52,5 @@ jobs:
             opencode-rune-cua-overlay.exe.sha256
             opencode-rune-cua-bundle.zip
             opencode-rune-cua-source.zip
+          body_path: notes.md
           generate_release_notes: true
