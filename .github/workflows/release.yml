@@ -32,7 +32,7 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'bundle'
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item plugin.toml, init.js, targets.js, LICENSE, README.md, CHANGELOG.md -Destination $stage
-          Copy-Item locales, mcp -Destination $stage -Recurse
+          Copy-Item locales, mcp, skill -Destination $stage -Recurse
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'opencode-rune-cua-bundle.zip'
 
           # Everything tracked, for reading or building.

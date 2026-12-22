@@ -26,7 +26,7 @@ jobs:
           node --check init.js
           node tests/parsers.js
           node tests/events.js
-          node --test tests/proxy.test.mjs
+          node --test tests/proxy.test.mjs tests/settings.test.mjs
 
       - name: Rust
         working-directory: native
