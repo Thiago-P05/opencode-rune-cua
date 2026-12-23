@@ -104,7 +104,7 @@ test('window targets reach the halo feed, including from results and end_session
   await f.close();
   const lines = (await import('node:fs')).readFileSync(feedFile, 'utf8').trim().split('\n');
   assert.equal(process.platform === 'win32' ? lines.join('|') : '', process.platform === 'win32'
-    ? 'T\t99\t9\t\t|A|T\t0\t5\t\t|T\t55\t5\t\t|H' : '');
+    ? 'T\t99\t9\t\t|T\t99\t9\t\t|T\t0\t5\t\t|T\t55\t5\t\t|H' : '');
 });
 
 test('the proxy and a driver that ignores EOF both exit when the client closes stdin', async t => {
@@ -156,7 +156,7 @@ test('packed surface targets reach the halo feed', async t => {
   await f.close();
   const lines = (await import('node:fs')).readFileSync(feedFile, 'utf8').trim().split('\n');
   assert.equal(process.platform === 'win32' ? lines.join('|') : '', process.platform === 'win32'
-    ? 'T\t0\t21080\t\t|A|T\t3344852\t0\t\tOpenCode Dev|H' : '');
+    ? 'T\t0\t21080\t\t|T\t0\t21080\t\t|T\t3344852\t0\t\tOpenCode Dev|H' : '');
 });
 
 test('computer({stop:true}) wins over a late view response', async t => {
@@ -178,7 +178,7 @@ test('computer({stop:true}) wins over a late view response', async t => {
   await f.read();
   await f.close();
   const lines = readFileSync(feedFile, 'utf8').trim().split('\n');
-  assert.deepEqual(lines, ['T\t0\t21080\t\t', 'A', 'H']);
+  assert.deepEqual(lines, ['T\t0\t21080\t\t', 'T\t0\t21080\t\t', 'H']);
 });
 
 test('only the most recent pending call can set the target from its reply', async t => {
@@ -427,4 +427,80 @@ test('with CUA_HALO_YIELD=1 a fresh PAUSE delays forwarding until the user settl
   assert.equal(reply.id, 2); // eventually forwarded, not dropped
   assert.ok(waited >= 1100 && waited < 5000, 'waited ' + waited + 'ms for the PAUSE to age out');
   await f.close();
+});
+
+// A driver that never answers, for what the proxy does while a call is out.
+function silent(t, name, env = {}, args = []) {
+  const dir = mkdtempSync(join(tmpdir(), name));
+  const files = { feed: join(dir, 'feed.txt'), control: join(dir, 'control.txt'), driver: join(dir, 'mcp') };
+  t.after(() => { for (const p of Object.values(files)) { try { unlinkSync(p); } catch {} } rmdirSync(dir); });
+  writeFileSync(files.driver, `
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const msg = JSON.parse(line);
+      if (msg.reply) console.log(JSON.stringify(msg.reply));
+      if (msg.params?.arguments?.stop === true) console.log(JSON.stringify({ id: 1, result: { content: [{ type: 'text', text: 'Current view 2 · window 222. ok' }] } }));
+    });
+  `);
+  const f = fixture(t, { CUA_HALO_FEED: files.feed, CUA_HALO: '1', CUA_TURBO: '0', ...env }, dir);
+  const send = (msg) => f.write(JSON.stringify(msg) + '\n');
+  return { ...f, files, send, feed: () => readFileSync(files.feed, 'utf8').split('\n').filter(Boolean) };
+}
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('a call that is out keeps the halo awake, and cancelling it ends that', async t => {
+  if (process.platform !== 'win32') return;
+  const f = silent(t, 'halo-cancelled-');
+  f.send({ id: 1, method: 'tools/call', params: { name: 'computer', arguments: { window: 111 } } });
+  await wait(1600);
+  assert.ok(f.feed().includes('A'));
+  f.send({ method: 'notifications/cancelled', params: { requestId: 1 } });
+  await wait(200);
+  const beats = f.feed().length;
+  await wait(2200);
+  assert.equal(f.feed().length, beats);
+  await f.close();
+});
+
+test('a call that never gets an answer expires', async t => {
+  if (process.platform !== 'win32') return;
+  // The proxy's clock runs 600 times faster here: five minutes are half a second.
+  const clock = 'data:text/javascript,' + encodeURIComponent('const now = Date.now, from = now(); Date.now = () => from + (now() - from) * 600;');
+  const f = silent(t, 'halo-expired-', { NODE_OPTIONS: '--import ' + clock });
+  f.send({ id: 1, method: 'tools/call', params: { name: 'computer', arguments: { window: 111 } } });
+  await wait(1500);
+  const beats = f.feed().length;
+  await wait(2200);
+  assert.equal(f.feed().length, beats);
+  await f.close();
+});
+
+test('the reply of a stopped batch does not bring the halo back', async t => {
+  if (process.platform !== 'win32') return;
+  const f = silent(t, 'halo-stopped-reply-');
+  f.send({ id: 1, method: 'tools/call', params: { name: 'computer', arguments: { view: 1, actions: [] } } });
+  await wait(300);
+  writeFileSync(f.files.control, 'STOP\t' + Date.now() + '\n');
+  assert.equal(JSON.parse(await f.read()).id, 1);
+  await f.close();
+  assert.deepEqual(f.feed().filter((line) => line.startsWith('T')), []);
+});
+
+test('a RESUME after a STOP lets the next call through', async t => {
+  if (process.platform !== 'win32') return;
+  const f = silent(t, 'halo-resume-');
+  writeFileSync(f.files.control, 'STOP\t' + (Date.now() - 50) + '\nRESUME\t' + Date.now() + '\n');
+  f.send({ id: 5, method: 'tools/call', params: { name: 'computer', arguments: { view: 1 } }, reply: { id: 5, result: { content: [] } } });
+  assert.equal(JSON.parse(await f.read()).result.isError, undefined);
+  await f.close();
+});
+
+test('the proxy asks the overlay for PAUSE lines only with CUA_HALO_YIELD=1', async t => {
+  if (process.platform !== 'win32') return;
+  for (const [yieldMode, expected] of [['', ['T\t111\t0\t\t']], ['1', ['Y', 'T\t111\t0\t\t']]]) {
+    const f = silent(t, 'halo-ask-yield-', { CUA_HALO_YIELD: yieldMode });
+    f.send({ id: 1, method: 'tools/call', params: { name: 'computer', arguments: { window: 111 } }, reply: { id: 1, result: { content: [] } } });
+    await f.read();
+    await f.close();
+    assert.deepEqual(f.feed(), expected);
+  }
 });

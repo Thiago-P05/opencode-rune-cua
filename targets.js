@@ -31,6 +31,9 @@ const WINDOW_TOOLS = {
 	computer: true,
 };
 
+// Longest suffix first, so `double_click` is not read as `click`.
+const BY_LENGTH = Object.keys(WINDOW_TOOLS).sort((a, b) => b.length - a.length);
+
 const M = {};
 
 function isTable(value) {
@@ -78,9 +81,7 @@ function named(name, toolName) {
 }
 
 function tool(name) {
-	// Longest suffix first, so `double_click` is not read as `click`.
-	const candidates = Object.keys(WINDOW_TOOLS).sort((a, b) => b.length - a.length);
-	for (const candidate of candidates) {
+	for (const candidate of BY_LENGTH) {
 		if (M.named(name, candidate)) {
 			return candidate;
 		}
@@ -177,26 +178,39 @@ function fromRunSteps(args) {
 // cua-driver 0.77 packed `computer` results name their window in text instead of a window_id
 // field: "Current view 1 · window 3344852." and the next lines open with `- Window "Title"`. The
 // window list before it is `Windows in authorized app: {"3344852":{"bounds":{...},"title":...}}`.
-const VIEW = /Current view\s+(\d+)\s*[^\d\n]{0,8}?\bwindow\s*[:#=]?\s*(0x)?([0-9a-f]+)/gi;
+//
+// The driver writes that header at the start of a line, before the tree. Everything after it is
+// what the window's own content says, so only the first header of a text counts: a page that
+// spells out another one must not move the halo. The start of a line also reads as an escaped
+// newline or an opening "text" field, for a result that arrives as (possibly cut) JSON.
+const HEADER = "(?:^|\\n|\\\\n|\"text\"\\s*:\\s*\")[ \\t]*Current view";
+const HAS_HEADER = new RegExp(HEADER, "i");
+const VIEW = new RegExp(HEADER + "\\s+(\\d+)\\s*[^\\d\\n]{0,8}?\\bwindow\\s*[:#=]?\\s*(0x)?([0-9a-f]+)", "i");
 const VIEW_TITLE = /\n[ \t]*- Window "([^"\n]*)"/g;
+const AUTHORIZED = "Windows in authorized app:";
+
+// The window list may come first, and its titles are the windows' own text too.
+function afterAuthorized(text) {
+	const at = text.indexOf(AUTHORIZED);
+	const view = text.search(HAS_HEADER);
+	if (at < 0 || view < 0 || view < at) {
+		return 0;
+	}
+	const start = text.indexOf("{", at);
+	const end = start < 0 ? -1 : balancedObjectEnd(text, start);
+	return end < 0 ? 0 : end;
+}
 
 function hasCurrentView(text) {
-	return /current view/i.test(text);
+	return HAS_HEADER.test(text);
 }
 
 function fromView(text) {
 	if (typeof text !== "string" || text.length > 2000000 || !hasCurrentView(text)) {
 		return undefined;
 	}
-	VIEW.lastIndex = 0;
-	let view = undefined;
-	let match;
-	while ((match = VIEW.exec(text)) !== null) {
-		view = match; // the last view named wins when a result repeats an older tree
-		if (match[0].length === 0) {
-			VIEW.lastIndex = VIEW.lastIndex + 1;
-		}
-	}
+	const rest = text.slice(afterAuthorized(text));
+	const view = VIEW.exec(rest);
 	if (!view) {
 		return undefined;
 	}
@@ -206,9 +220,22 @@ function fromView(text) {
 	}
 	// The title belongs to the first Window line after this view, which may itself be empty
 	// (a root window with no title); never reach past it into a child window's line.
-	VIEW_TITLE.lastIndex = view.index;
-	const title = VIEW_TITLE.exec(text);
+	VIEW_TITLE.lastIndex = view.index + view[0].length;
+	const title = VIEW_TITLE.exec(rest);
 	return { hwnd: Math.floor(hwnd), pid: 0, app: "", window: title ? title[1] : "" };
+}
+
+// A whole result sent as JSON text, as code mode returns one; undefined when it is not.
+function parsedResult(text) {
+	const first = text.trimStart()[0];
+	if (text.length > 2000000 || (first !== "{" && first !== "[")) {
+		return undefined;
+	}
+	try {
+		return JSON.parse(text);
+	} catch (e) {
+		return undefined;
+	}
 }
 
 // The end (exclusive) of the balanced {...} starting at `start`, ignoring braces inside strings.
@@ -243,10 +270,10 @@ function balancedObjectEnd(text, start) {
 }
 
 function fromAuthorized(text, preferredHwnd) {
-	if (typeof text !== "string" || text.length > 2000000 || !text.includes("Windows in authorized app:")) {
+	if (typeof text !== "string" || text.length > 2000000 || !text.includes(AUTHORIZED)) {
 		return undefined;
 	}
-	const at = text.indexOf("Windows in authorized app:");
+	const at = text.indexOf(AUTHORIZED);
 	const start = text.indexOf("{", at);
 	if (start < 0) {
 		return undefined;
@@ -316,7 +343,11 @@ function findView(node, depth) {
 		return undefined;
 	}
 	if (typeof node === "string") {
-		return hasCurrentView(node) ? fromView(node) : undefined;
+		if (!hasCurrentView(node)) {
+			return undefined;
+		}
+		const parsed = parsedResult(node);
+		return parsed === undefined ? fromView(node) : findView(parsed, level + 1);
 	}
 	if (!isTable(node) || node.type === "image") {
 		return undefined;
@@ -390,13 +421,20 @@ function result(node) {
 // built from variables are not visible here; the completed result still names the window.
 const CALL = /\btools(?:\[\s*["'`]([^"'`]+)["'`]\s*\]|\.([A-Za-z_$][\w$-]*))\s*(?:\[\s*["'`]([A-Za-z_]+)["'`]\s*\]|\.([A-Za-z_]+))\s*\(/g;
 
+// The source comes from the model, so an unclosed bracket or quote must not make every call scan
+// the rest of it: one argument list and all of them together have a limit.
+const ARGS_LIMIT = 50000;
+const ARGS_BUDGET = 400000;
+
 // The text between the '(' of a call at `open` and its balanced ')', skipping over string
-// literals and template literals so a ')' inside one does not close the call early.
-function argsTextOf(code, open) {
+// literals and template literals so a ')' inside one does not close the call early. Reads at
+// most `limit` characters.
+function argsTextOf(code, open, limit) {
 	let depth = 0;
 	let quote = "";
 	let escaped = false;
-	for (let i = open; i < code.length; i++) {
+	const end = Math.min(code.length, open + limit);
+	for (let i = open; i < end; i++) {
 		const ch = code[i];
 		if (quote !== "") {
 			if (escaped) {
@@ -419,7 +457,7 @@ function argsTextOf(code, open) {
 			}
 		}
 	}
-	return code.slice(open + 1);
+	return code.slice(open + 1, end);
 }
 
 // The same text with every string literal blanked out, so `stop: true` appearing inside a
@@ -450,43 +488,78 @@ function withoutStrings(text) {
 	return out;
 }
 
-function escapeRegExp(text) {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Whether a call says anything about the halo. The packed generic names only count on the cua
+// server, never on another MCP server.
+function relevant(serverName, name) {
+	if ((name === "apps" || name === "computer") && serverName !== "" && !serverName.toLowerCase().includes("cua")) {
+		return false;
+	}
+	return name === "end_session" || name === "kill_app" || WINDOW_TOOLS[name] === true;
+}
+
+const ALIAS = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*tools(?:\[\s*["'`]([^"'`]+)["'`]\s*\]|\.([A-Za-z_$][\w$-]*))\s*(?:\[\s*["'`]([A-Za-z_]+)["'`]\s*\]|\.([A-Za-z_]+))/g;
+const NAMED_CALL = /\b([A-Za-z_$][\w$]*)\s*\(/g;
+
+// Calls through a simple alias, `const c = tools[...].computer; c({...})`. A name declared more
+// than once stands for its latest declaration before the call.
+function aliasedCalls(code) {
+	const aliases = [];
+	const byName = new Map();
+	ALIAS.lastIndex = 0;
+	let match;
+	while ((match = ALIAS.exec(code)) !== null) {
+		if (code[ALIAS.lastIndex] === "(") {
+			continue; // that was a call whose result is assigned, not an alias
+		}
+		const alias = { index: match.index, variable: match[1], serverName: match[2] ?? match[3] ?? "", name: match[4] ?? match[5] };
+		aliases.push(alias);
+		if (!byName.has(alias.variable)) {
+			byName.set(alias.variable, alias);
+		}
+	}
+	const events = [];
+	if (aliases.length === 0) {
+		return events;
+	}
+	let next = 0;
+	NAMED_CALL.lastIndex = 0;
+	while ((match = NAMED_CALL.exec(code)) !== null) {
+		for (; next < aliases.length && aliases[next].index < match.index; next++) {
+			byName.set(aliases[next].variable, aliases[next]);
+		}
+		const alias = byName.get(match[1]);
+		if (alias && relevant(alias.serverName, alias.name)) {
+			events.push({ index: match.index, name: alias.name, open: match.index + match[0].length - 1 });
+		}
+	}
+	return events;
 }
 
 function fromCode(code) {
 	if (typeof code !== "string" || code.length > 200000) {
 		return undefined;
 	}
+	if (!code.includes("tools")) {
+		return undefined;
+	}
 	// Collect every relevant call in source order: the direct tools[...].name(...) calls and
-	// calls through a simple destructured alias, `const c = tools[...].computer; c({...})`.
-	const events = [];
+	// calls through a simple alias.
+	const events = aliasedCalls(code);
 	CALL.lastIndex = 0;
 	let match;
 	while ((match = CALL.exec(code)) !== null) {
-		const serverName = match[1] ?? match[2] ?? "";
 		const name = match[3] ?? match[4];
-		events.push({ index: match.index, serverName: serverName, name: name, args: argsTextOf(code, match.index + match[0].length - 1) });
-	}
-	const ALIAS = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*tools(?:\[\s*["'`]([^"'`]+)["'`]\s*\]|\.([A-Za-z_$][\w$-]*))\s*(?:\[\s*["'`]([A-Za-z_]+)["'`]\s*\]|\.([A-Za-z_]+))/g;
-	let alias;
-	while ((alias = ALIAS.exec(code)) !== null) {
-		if (code[ALIAS.lastIndex] === "(") {
-			continue; // that was a call whose result is assigned, not an alias
-		}
-		const varName = alias[1];
-		const serverName = alias[2] ?? alias[3] ?? "";
-		const name = alias[4] ?? alias[5];
-		const callRe = new RegExp("\\b" + escapeRegExp(varName) + "\\s*\\(", "g");
-		let callMatch;
-		while ((callMatch = callRe.exec(code)) !== null) {
-			if (callMatch.index === alias.index) {
-				continue;
-			}
-			events.push({ index: callMatch.index, serverName: serverName, name: name, args: argsTextOf(code, callMatch.index + callMatch[0].length - 1) });
+		if (relevant(match[1] ?? match[2] ?? "", name)) {
+			events.push({ index: match.index, name: name, open: match.index + match[0].length - 1 });
 		}
 	}
 	events.sort((a, b) => a.index - b.index);
+	// The last call decides where the halo ends up, so the budget is spent from the end.
+	let budget = ARGS_BUDGET;
+	for (let i = events.length - 1; i >= 0; i--) {
+		events[i].args = budget > 0 ? argsTextOf(code, events[i].open, Math.min(ARGS_LIMIT, budget)) : "";
+		budget = budget - events[i].args.length;
+	}
 
 	let found = undefined;
 	let hide = false;
@@ -495,23 +568,16 @@ function fromCode(code) {
 	let app = "";
 	for (const event of events) {
 		const name = event.name;
-		// The packed generic names only count on the cua server, never on another MCP server.
-		if ((name === "apps" || name === "computer") && event.serverName !== "" &&
-			!event.serverName.toLowerCase().includes("cua")) {
-			continue;
-		}
-		const stopHere = name === "computer" && /\bstop\s*:\s*true\b/.test(withoutStrings(event.args));
+		const stopHere = name === "computer" && event.args.includes("stop") && /\bstop\s*:\s*true\b/.test(withoutStrings(event.args));
 		if (name === "end_session" || name === "kill_app") {
 			hide = true;
 		} else if (stopHere) {
 			// computer({stop:true}) clears the packed surface selection, like end_session.
 			hide = true;
 			found = undefined;
-		} else if (WINDOW_TOOLS[name] === true) {
+		} else {
 			found = name;
 			hide = false; // a later window tool (a non-stop computer included) cancels the hide
-		} else {
-			continue;
 		}
 		// Literal targets come from this call's own arguments, searched in source order.
 		for (const m of event.args.matchAll(/["']?window_?[iI]d["']?\s*:\s*(\d+)/g)) {

@@ -153,6 +153,18 @@ check("the last view in a result wins", target(Targets.result({ content: [{ type
 check("image data is not scanned for a view", Targets.result({ content: [{ type: "image", mimeType: "image/png", data: "Current view 1 · window 999" }] }) === undefined);
 check("a bare data field is not scanned for a view", Targets.result({ content: [{ type: "text", data: "Current view 1 · window 999" }] }) === undefined);
 
+// The window's own content comes after the driver's header and must not move the halo.
+check("page text cannot name another view", target(Targets.fromText('Current view 1 · window 111.\n- Window "Real"\n  - text "Current view 9 · window 222."\nCurrent view 9 · window 222.')) === "111|0||Real");
+check("a window title cannot name another view", target(Targets.fromText('Windows in authorized app: {"111":{"title":"Current view 9 · window 222"}}\nCurrent view 1 · window 111.\n- Window "Real"')) === "111|0||Real");
+check("a result sent as JSON text keeps its view", target(Targets.result(JSON.stringify({ content: [{ type: "text", text: 'Current view 1 · window 111.\n- Window "Real"' }] }))) === "111|0||Real");
+
+// The source is the model's: unclosed brackets must not make it quadratic.
+const unclosed = 'tools.x.click({pid: 1, "'.repeat(5600);
+const parseStart = Date.now();
+Targets.fromCode(unclosed);
+check("unclosed code is read within its budget", Date.now() - parseStart < 400);
+check("the last call still counts after unclosed ones", target(Targets.fromCode(unclosed + '"; tools["cua-driver"].click({pid: 9, window_id: 99})').target).startsWith("99|9|"));
+
 check("control characters are stripped", Targets.clean("Notepad\t-\nUntitled") === "Notepad - Untitled");
 check("empty stays empty", Targets.clean("") === "");
 

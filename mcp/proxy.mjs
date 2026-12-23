@@ -84,8 +84,41 @@ let pendingId; // only the most recent unresolved target can still change the ha
 let lastFeed = '';
 // A long run_steps is one call: no new command reaches the overlay while it runs, so its idle fade would hide the
 // halo halfway through. Keep it awake with an activity line every second until the reply arrives.
-const inflight = new Set();
-setInterval(() => { if (inflight.size && lastFeed) feed('A'); }, 1000).unref();
+// A call may never get an answer (the client cancelled it, the driver lost it), so each one also expires.
+const CALL_TTL_MS = 5 * 60 * 1000;
+const inflight = new Map(); // request id -> when it was forwarded
+let watching; // the timer below, which only runs while a call is out
+let lastBeat = 0;
+function trackCall(id) {
+  if (inflight.size >= 64) inflight.delete(inflight.keys().next().value);
+  inflight.set(id, Date.now());
+  if (watching) return;
+  lastBeat = Date.now();
+  watching = setInterval(watchCalls, 100);
+  watching.unref();
+}
+function watchCalls() {
+  const now = Date.now();
+  for (const [id, since] of inflight) {
+    if (now - since < CALL_TTL_MS) break; // oldest first
+    forgetCall(id);
+  }
+  if (!inflight.size) {
+    clearInterval(watching);
+    watching = undefined;
+    return;
+  }
+  if (now - lastBeat >= 1000) {
+    lastBeat = now;
+    if (lastFeed) feed('A');
+  }
+  watchStop();
+}
+function forgetCall(id) {
+  inflight.delete(id);
+  requestTools.delete(id);
+  if (pendingId === id) pendingId = undefined;
+}
 function feed(line) {
   try {
     if (!existsSync(dirname(feedPath))) return;
@@ -99,16 +132,35 @@ if (haloFeed) {
   try { if (existsSync(dirname(feedPath))) writeFileSync(feedPath, ''); } catch { /* the halo is optional */ }
 }
 function setTarget(target) {
-  const line = ['T', target.hwnd || 0, target.pid || 0, targets.clean(target.app), targets.clean(target.window)].join('\t');
-  feed(line === lastFeed ? 'A' : line);
-  lastFeed = line;
+  lastFeed = ['T', target.hwnd || 0, target.pid || 0, targets.clean(target.app), targets.clean(target.window)].join('\t');
+  repeatTarget();
+}
+// Every call names its target again, also when it did not change: the overlay may have let go of it after its idle
+// time, and only the overlay knows. `A` is just the heartbeat of a call that is still out.
+function repeatTarget() {
+  feed(yieldOff ? lastFeed : 'Y\n' + lastFeed);
 }
 
 // ------------------------------------------------------------ Skydive controls
 // control.txt, written by the overlay hooks, holds `STOP\t<unix_ms>` (Esc twice) and
 // `PAUSE\t<unix_ms>` (the user moved the real mouse) lines. Read only its tail: the newest
-// lines are the only ones that can still be inside their 15 s / 1.2 s windows.
+// lines are the only ones that can still be inside their 15 s / 1.2 s windows. The plugin adds
+// `RESUME\t<unix_ms>` when the user writes to the stopped session: that STOP is over.
+let controlStamp = '';
+let control = { stop: 0, pause: 0 };
 function readControl() {
+  let stamp;
+  try {
+    const { size, mtimeMs } = statSync(controlPath);
+    stamp = size + ' ' + mtimeMs;
+  } catch { stamp = ''; }
+  if (stamp !== controlStamp || !stamp) {
+    controlStamp = stamp;
+    control = parseControl();
+  }
+  return control;
+}
+function parseControl() {
   const out = { stop: 0, pause: 0 };
   let fd;
   try {
@@ -127,6 +179,7 @@ function readControl() {
       if (!Number.isFinite(ts) || ts <= 0) continue;
       if (line.startsWith('STOP')) out.stop = ts;
       else if (line.startsWith('PAUSE')) out.pause = ts;
+      else if (line.startsWith('RESUME') && ts >= out.stop) out.stop = 0;
     }
   } catch { /* no control file: nobody asked to stop or pause */ } finally {
     if (fd !== undefined) { try { closeSync(fd); } catch { /* already gone */ } }
@@ -175,7 +228,6 @@ function toolResult(result) {
 function rejectStopped(id) {
   pendingId = undefined;
   lastFeed = '';
-  inflight.delete(id);
   feed('H');
   const text = 'The user stopped the task by pressing Esc twice. Stop now, do not retry, and wait for the user.';
   try {
@@ -199,16 +251,17 @@ function cancelInFlight() {
   try { driver.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: id, method: 'tools/call', params: params }) + '\n'); } catch { /* driver gone */ }
   log('STOP: sent computer({stop:true}) for the running batch');
 }
-if (haloFeed && !escStopOff) {
-  lastStopSeen = readControl().stop;
-  setInterval(() => {
-    if (!inflight.size) return;
-    const stop = readControl().stop;
-    if (stop > lastStopSeen) {
-      lastStopSeen = stop;
-      if (Date.now() - stop <= 15000) cancelInFlight();
-    }
-  }, 100).unref();
+if (haloFeed && !escStopOff) lastStopSeen = readControl().stop;
+function watchStop() {
+  if (escStopOff) return;
+  const stop = readControl().stop;
+  if (stop <= lastStopSeen) return;
+  lastStopSeen = stop;
+  if (Date.now() - stop > 15000) return;
+  // The halo is hidden already: neither the heartbeat nor the stopped call's reply may bring it back.
+  pendingId = undefined;
+  lastFeed = '';
+  cancelInFlight();
 }
 
 // ------------------------------------------------------------ click marks
@@ -257,11 +310,8 @@ function authorizedBounds(text) {
   if (!windows || typeof windows !== 'object') return null;
   // Prefer the window the same result says is being viewed; otherwise the first listed.
   let preferred = '';
-  const view = /Current view\s+\d+[^\d\n]{0,24}?window\s*(0x)?([0-9a-f]+)/i.exec(text);
-  if (view) {
-    const hwnd = view[1] ? parseInt(view[2], 16) : parseInt(view[2], 10);
-    if (Number.isFinite(hwnd) && Object.prototype.hasOwnProperty.call(windows, String(hwnd))) preferred = String(hwnd);
-  }
+  const view = targets.fromView(text);
+  if (view && Object.prototype.hasOwnProperty.call(windows, String(view.hwnd))) preferred = String(view.hwnd);
   const keys = preferred ? [preferred].concat(Object.keys(windows).filter((k) => k !== preferred)) : Object.keys(windows);
   for (const key of keys) {
     const bounds = windows[key]?.bounds;
@@ -297,13 +347,14 @@ function rememberGeometry(msg) {
 function pointOf(value) {
   return Array.isArray(value) && value.length >= 2 && Number.isFinite(value[0]) && Number.isFinite(value[1]) ? value : null;
 }
-// Write one `C` feed line per coordinate action, before the call is forwarded to the driver.
+// Write one `C` feed line per coordinate action, in one append, before the call is forwarded to the driver.
 function emitClickMarks(args) {
   if (!lastImageSize || !lastWindowBounds || !args || typeof args !== 'object' || !Array.isArray(args.actions)) return;
   const imgW = lastImageSize.width;
   const imgH = lastImageSize.height;
   const b = lastWindowBounds;
   if (!(imgW > 0 && imgH > 0 && b.width > 0 && b.height > 0)) return;
+  const marks = [];
   const screenX = (x) => Math.round(b.x + x * b.width / imgW);
   const screenY = (y) => Math.round(b.y + y * b.height / imgH);
   for (const action of args.actions) {
@@ -320,8 +371,9 @@ function emitClickMarks(args) {
       kind = 'scroll';
       point = [action.scroll.x, action.scroll.y];
     }
-    if (kind && point) feed('C\t' + screenX(point[0]) + '\t' + screenY(point[1]) + '\t' + kind);
+    if (kind && point) marks.push('C\t' + screenX(point[0]) + '\t' + screenY(point[1]) + '\t' + kind);
   }
+  if (marks.length) feed(marks.join('\n'));
 }
 
 function observeRequest(msg) {
@@ -329,7 +381,7 @@ function observeRequest(msg) {
   const name = msg.params.name;
   const args = msg.params.arguments;
   const tool = targets.tool(name);
-  if (requestTools.size >= 256) requestTools.clear();
+  if (requestTools.size >= 256) requestTools.delete(requestTools.keys().next().value);
   if (tool) requestTools.set(msg.id, tool);
   // computer({stop:true}) clears the packed surface's selection, like end_session does a session.
   const stops = targets.named(name, 'computer') && args && typeof args === 'object' && !Array.isArray(args) && args.stop === true;
@@ -340,12 +392,11 @@ function observeRequest(msg) {
     return;
   }
   if (!tool) return;
-  if (tool === 'computer') emitClickMarks(args);
   const target = tool === 'run_steps' ? targets.fromRunSteps(args) : targets.fromArgs(args, tool);
   if (target) setTarget(target);
-  else if (lastFeed) feed('A');
-  if (inflight.size >= 64) inflight.clear();
-  inflight.add(msg.id);
+  else if (lastFeed) repeatTarget();
+  if (tool === 'computer') emitClickMarks(args);
+  trackCall(msg.id);
   pendingId = target && target.hwnd > 0 ? undefined : msg.id;
 }
 function observeResponse(msg) {
@@ -384,9 +435,14 @@ let implicitStarted = false;
 let internalId;
 async function request(line) {
   if (!modern && line.includes('2026-07-28')) modern = true;
-  if (haloFeed && line.includes('"tools/call"')) {
-    let msg = null;
+  let msg = null;
+  if (haloFeed && line.includes('notifications/cancelled')) {
+    // MCP lets the driver skip the reply to a cancelled request.
     try { msg = JSON.parse(line); } catch { /* not JSON */ }
+    if (msg?.method === 'notifications/cancelled') forgetCall(msg.params?.requestId);
+  }
+  if (haloFeed && line.includes('"tools/call"')) {
+    try { msg ??= JSON.parse(line); } catch { /* not JSON */ }
     if (msg) {
       noteProtocol(line, msg);
       const name = msg.params?.name;
@@ -402,7 +458,7 @@ async function request(line) {
     }
   }
   if (!turbo) return line;
-  const msg = JSON.parse(line);
+  msg ??= JSON.parse(line);
   if (msg?.method === 'tools/list' && msg.id !== undefined) {
     if (listIds.size >= 256) listIds.delete(listIds.values().next().value);
     listIds.add(msg.id);

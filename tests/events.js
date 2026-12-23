@@ -76,6 +76,7 @@ const ui = {
 vm.runInNewContext(fs.readFileSync(require.resolve("../init"), "utf8"), {
 	module: {}, require: name => {
 		if (name === "./targets") return require("../targets");
+		if (name === "./overlay") return require("../overlay");
 		if (name === "@opencode/ui") return ui;
 		return { defineWindow: fn => fn(context) };
 	},
@@ -96,7 +97,7 @@ exits[0]({});
 event("d", "running", { pid: 2, window_id: 22 });
 event("e", "completed", {}, "", "cua_end_session");
 event("d", "completed", { pid: 2, window_id: 22 });
-assert.deepEqual(lines.slice(3), ["T\t22\t2", "A", "H"]);
+assert.deepEqual(lines.slice(3), ["T\t22\t2", "T\t22\t2", "H"]);
 // Code mode: the same calls arrive as one `execute` tool whose input is source code.
 lines.length = 0;
 running = true;
@@ -201,15 +202,23 @@ assert.deepEqual(lines, ["T\t55\t5", "H"]);
 // Session end hides; an idle session hides only when it ended in error.
 lines.length = 0;
 running = true;
-event("sd1", "running", { pid: 6, window_id: 66 });
+const inSession = (id, input, sessionID) =>
+	emit({ type: "tool", id, tool: "cua_click", state: { status: "running", input } }, sessionID);
+inSession("sd1", { pid: 6, window_id: 66 }, "sD");
+// Someone else's session changes nothing.
 handlers["session.deleted"]({ data: {} });
+handlers["session.deleted"]({ data: { sessionID: "other" } });
+handlers["session.deleted"]({ serverId: "elsewhere", data: { sessionID: "sD" } });
+assert.deepEqual(lines, ["T\t66\t6"]);
+handlers["session.deleted"]({ data: { sessionID: "sD" } });
 assert.deepEqual(lines, ["T\t66\t6", "H"]);
 lines.length = 0;
 running = true;
-event("sd2", "running", { pid: 6, window_id: 66 });
-handlers["session.idle"]({ data: {} });
+inSession("sd2", { pid: 6, window_id: 66 }, "sD");
+handlers["session.idle"]({ data: { sessionID: "sD" } });
+handlers["session.idle"]({ data: { sessionID: "other", error: "boom" } });
 assert.deepEqual(lines, ["T\t66\t6"]);
-handlers["session.idle"]({ data: { error: "boom" } });
+handlers["session.idle"]({ data: { sessionID: "sD", error: "boom" } });
 assert.deepEqual(lines, ["T\t66\t6", "H"]);
 // Another MCP server's packed tools move nothing; a nameless v2 stop still counts.
 lines.length = 0;
@@ -290,7 +299,7 @@ assert.deepEqual(lines, ["T\t0\t21080", "A"]);
 	v2("session.tool.input.started", { id: "own2", sessionID: "sB2", name: "cua_click" });
 	v2("session.tool.called", { id: "own2", sessionID: "sB2", input: { pid: 8, window_id: 88 } });
 	assert.equal(JSON.stringify(owners), JSON.stringify([["sA2", { badge: "cua" }], ["sA2", null], ["sB2", { badge: "cua" }]]));
-	handlers["session.deleted"]({ data: {} });
+	handlers["session.deleted"]({ data: { info: { id: "sB2" } } });
 	assert.deepEqual(owners.slice(3), [["sB2", null]]);
 	owners.length = 0;
 	lines.length = 0;

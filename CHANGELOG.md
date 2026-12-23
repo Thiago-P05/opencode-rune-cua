@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.10.0 - 2026-12-22
+
+Lighter overlay, one halo for all windows, and a halo that comes back when it should. The new plugin, proxy and
+overlay work with the previous versions of each other, but update all three to get every fix.
+
+### Fixed
+
+- **The halo returns to the same window.** After it faded, another call on that window showed nothing until the
+  agent moved to a different one.
+- **The pill, the chip and the badge go with the halo.** They kept saying "using X" after the halo faded or after
+  Esc twice.
+- **One halo for all windows.** Each OpenCode window started its own overlay, so two windows drew two halos.
+- **Another session ending no longer hides the halo.** Only the session that drives it does.
+- **The last click mark is erased** instead of leaving a ring on the halo.
+- **Holding Esc is one press**, not two.
+- **A cancelled or lost call no longer keeps the halo on**, and the reply of a stopped batch no longer brings it back.
+- **Writing to a session you just stopped works at once.** Its calls were refused for up to 15 seconds.
+- **Text inside a window cannot move the halo.** Only the driver's own header names the window.
+- `build.ps1` stops when cargo fails instead of installing an older overlay.
+
+### Security
+
+- The installer checks the plugin bundle's SHA-256, as it did with the overlay, and replaces the installed files only
+  once everything is good. Releases before this one have no hash for the bundle: use `-AllowUnverifiedBundle`.
+
+### Changed
+
+- **No mouse hook unless asked.** The overlay listened to every mouse move in the system for the opt-in mouse yield,
+  even with it off. Now `CUA_HALO_YIELD=1` turns it on, and both hooks are only installed while the halo is visible.
+- **Click marks redraw only themselves**, not the whole halo, and the halo's empty middle is no longer visited.
+- **No polling while idle.** The overlay sleeps until a command, a change to the feed file or a move of the window.
+- `control.txt` keeps its last lines instead of growing forever.
+- Changing the pill or the chip no longer restarts the overlay, and changing its look keeps the halo on screen.
+- Long code is read in bounded time to find its target window.
+
+### Added
+
+- Tests for several windows (`tests/shared.test.mjs`) and for the installer (`tests/install.test.mjs`).
+
 ## 0.9.0 - 2026-12-21
 
 ### Changed

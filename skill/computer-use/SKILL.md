@@ -49,7 +49,7 @@ Example: 7 × 8 in Calculator, verified, in one call:
 - **"bounds changed before input" / "window changes interrupt the batch":** nothing was sent. Retry once with the view that came
   back, adding `"wait_for": "window"`. Don't loop: if it fails twice, tell the user what's moving the window.
 - **Invalid program:** read the message and fix the action shape (for example, `type` needs a row, name or point). Don't guess twice.
-- **"The user stopped the task by pressing Esc twice":** the user took over. Stop calling tools, say what was done, and wait. In Rune a known proxy bug (2026-12-19, `opencode-rune-cua/mcp/proxy.mjs:166`) can surface the stop rejection as `Invalid result: missing required resultType` instead of the readable message; the stop still worked, so treat it the same way and stop.
+- **"The user stopped the task by pressing Esc twice":** the user took over. Stop calling tools, say what was done, and wait.
 
 ## Finish
 

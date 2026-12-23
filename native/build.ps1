@@ -13,9 +13,12 @@ param(
   [switch]$NoInstall
 )
 $ErrorActionPreference = 'Stop'
-$exe = Join-Path $PSScriptRoot 'target\release\opencode-rune-cua-overlay.exe'
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'target' }
+$exe = Join-Path $target 'release\opencode-rune-cua-overlay.exe'
 
 cargo build --release --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
+# A native command does not stop the script, and an older exe may still be there to copy.
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE; nothing was installed." }
 if ($NoInstall) {
   "built $exe"
   return

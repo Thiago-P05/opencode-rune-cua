@@ -9,7 +9,14 @@
 //!   A                               activity: keep the halo awake and pulse it
 //!   C <screenX> <screenY> <kind>    click ripple at a screen point (Skydive style)
 //!   H                               hide now
+//!   Y                               the proxy waits for the user's mouse: write PAUSE lines
 //!   Q                               quit
+//! An unknown command is ignored, so an older plugin or proxy and a newer overlay (or the other
+//! way round) keep working together.
+//!
+//! It answers on stdout, one word per line: `shown` when the halo appears, `idle` when it lets go
+//! of its target after the idle time, `stopped` after Esc twice.
+//!
 //! Exits when stdin closes, so it never outlives the plugin that started it.
 //!
 //! The window is click-through, never takes focus, stays directly above its target in
@@ -18,10 +25,11 @@
 
 #![windows_subsystem = "windows"]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -85,6 +93,20 @@ mod ffi {
         pub blend_flags: u8,
         pub source_constant_alpha: u8,
         pub alpha_format: u8,
+    }
+
+    #[repr(C)]
+    pub struct UPDATELAYEREDWINDOWINFO {
+        pub cb_size: u32,
+        pub hdc_dst: HDC,
+        pub dst: *const POINT,
+        pub size: *const SIZE,
+        pub hdc_src: HDC,
+        pub src: *const POINT,
+        pub key: u32,
+        pub blend: *const BLENDFUNCTION,
+        pub flags: u32,
+        pub dirty: *const RECT,
     }
 
     #[repr(C)]
@@ -202,11 +224,25 @@ mod ffi {
     pub const WH_MOUSE_LL: i32 = 14;
     pub const HC_ACTION: i32 = 0;
     pub const WM_KEYDOWN: u32 = 0x0100;
+    pub const WM_KEYUP: u32 = 0x0101;
     pub const WM_SYSKEYDOWN: u32 = 0x0104;
+    pub const WM_SYSKEYUP: u32 = 0x0105;
     pub const WM_MOUSEMOVE: u32 = 0x0200;
     pub const LLKHF_INJECTED: u32 = 0x10;
     pub const LLMHF_INJECTED: u32 = 0x1;
     pub const VK_ESCAPE: u32 = 0x1B;
+    pub const WM_APP: u32 = 0x8000;
+    pub const OBJID_WINDOW: i32 = 0;
+
+    pub const INFINITE: u32 = 0xffff_ffff;
+    pub const INVALID_HANDLE_VALUE: isize = -1;
+    pub const QS_ALLINPUT: u32 = 0x04ff;
+    pub const MWMO_INPUTAVAILABLE: u32 = 0x0004;
+    pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0002;
+    pub const TIMER_ALL_ACCESS: u32 = 0x001f_0003;
+    pub const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001;
+    pub const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0008;
+    pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0010;
 
     #[link(name = "user32")]
     extern "system" {
@@ -222,6 +258,10 @@ mod ffi {
             key: u32,
             blend: *const BLENDFUNCTION,
             flags: u32,
+        ) -> BOOL;
+        pub fn UpdateLayeredWindowIndirect(
+            hwnd: HWND,
+            info: *const UPDATELAYEREDWINDOWINFO,
         ) -> BOOL;
         pub fn GetDC(hwnd: HWND) -> HDC;
         pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
@@ -279,6 +319,20 @@ mod ffi {
             thread: u32,
             flags: u32,
         ) -> HWINEVENTHOOK;
+        pub fn UnhookWinEvent(hook: HWINEVENTHOOK) -> BOOL;
+        pub fn MsgWaitForMultipleObjectsEx(
+            count: u32,
+            handles: *const HANDLE,
+            millis: u32,
+            wake_mask: u32,
+            flags: u32,
+        ) -> u32;
+        pub fn PostThreadMessageW(
+            thread: u32,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> BOOL;
         pub fn TranslateMessage(msg: *const MSG) -> BOOL;
         pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
         pub fn SetWindowsHookExW(
@@ -356,6 +410,33 @@ mod ffi {
         ) -> BOOL;
         pub fn CloseHandle(handle: HANDLE) -> BOOL;
         pub fn GetTickCount64() -> u64;
+        pub fn GetCurrentThreadId() -> u32;
+        pub fn CreateEventW(
+            security: *const c_void,
+            manual_reset: BOOL,
+            initial: BOOL,
+            name: *const u16,
+        ) -> HANDLE;
+        pub fn SetEvent(event: HANDLE) -> BOOL;
+        pub fn WaitForSingleObject(handle: HANDLE, millis: u32) -> u32;
+        pub fn CreateWaitableTimerExW(
+            security: *const c_void,
+            name: *const u16,
+            flags: u32,
+            access: u32,
+        ) -> HANDLE;
+        pub fn SetWaitableTimer(
+            timer: HANDLE,
+            due: *const i64,
+            period: i32,
+            completion: *const c_void,
+            arg: *const c_void,
+            resume: BOOL,
+        ) -> BOOL;
+        pub fn FindFirstChangeNotificationW(path: *const u16, subtree: BOOL, filter: u32)
+            -> HANDLE;
+        pub fn FindNextChangeNotification(handle: HANDLE) -> BOOL;
+        pub fn FindCloseChangeNotification(handle: HANDLE) -> BOOL;
     }
 }
 
@@ -421,7 +502,7 @@ fn parse_color(text: &str) -> Option<Rgb> {
     })
 }
 
-/// Paints the halo into a top-down 32-bit premultiplied BGRA bitmap.
+/// Paints the halo into an empty (all zero) top-down 32-bit premultiplied BGRA bitmap.
 ///
 /// The original draws nested `DrawPath` pens with GDI+. The same shape comes out of one
 /// analytic distance-to-rounded-rect per pixel: a crisp gradient core on the edge, a
@@ -464,12 +545,30 @@ fn paint(bits: *mut u32, bw: i32, bh: i32, frame: Frame, c1: Rgb, c2: Rgb) {
 
     let inner_color = mix(c2, c1, 0.3);
 
+    // Deeper inside the window than the inner line and the corner radius every pixel is empty, and
+    // the bitmap starts empty: only the band along the edge is worth visiting.
+    let inset = inner.max(rad) + 1.0;
+    let hole_x = (
+        (cx - hw + inset).ceil().max(0.0) as i32,
+        (cx + hw - inset).floor().min(bw as f32) as i32,
+    );
+    let hole_y = (
+        (cy - hh + inset).ceil().max(0.0) as i32,
+        (cy + hh - inset).floor().min(bh as f32) as i32,
+    );
+
     for y in 0..bh {
         let py = y as f32 + 0.5;
         let qy = (py - cy).abs() - ey;
         let oy = qy.max(0.0);
         let row = unsafe { bits.add((y * bw) as usize) };
-        for x in 0..bw {
+        let hollow = hole_x.0 < hole_x.1 && y >= hole_y.0 && y < hole_y.1;
+        let (left, right) = if hollow {
+            (0..hole_x.0, hole_x.1..bw)
+        } else {
+            (0..bw, bw..bw)
+        };
+        for x in left.chain(right) {
             let px = x as f32 + 0.5;
             let qx = (px - cx).abs() - ex;
             let ox = qx.max(0.0);
@@ -543,68 +642,165 @@ fn ripple_shape(age: Duration, motion: bool, scale: f32) -> Option<(f32, f32)> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_ripples(
-    bits: *mut u32,
-    bw: i32,
-    bh: i32,
-    ripples: &[Ripple],
+/// A rectangle of the halo bitmap; right and bottom are exclusive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Area {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl Area {
+    fn overlaps(&self, other: &Area) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+
+    fn union(&self, other: &Area) -> Area {
+        Area {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+}
+
+/// Joins overlapping areas, so a pixel is uploaded once.
+fn merge_areas(areas: impl IntoIterator<Item = Area>) -> Vec<Area> {
+    let mut merged: Vec<Area> = Vec::new();
+    for mut area in areas {
+        while let Some(at) = merged.iter().position(|other| other.overlaps(&area)) {
+            area = area.union(&merged.swap_remove(at));
+        }
+        merged.push(area);
+    }
+    merged
+}
+
+/// The halo's pixels from under one ripple, to put back before the next frame draws it again.
+struct Stamp {
+    area: Area,
+    under: Vec<u32>,
+}
+
+/// How the ripples of one frame are drawn: where the bitmap sits on screen and with what look.
+#[derive(Clone, Copy)]
+struct Marks {
     origin: (i32, i32),
     scale: f32,
     motion: bool,
-    c1: Rgb,
-    c2: Rgb,
-) {
-    if ripples.is_empty() || bw <= 0 || bh <= 0 {
-        return;
+    color: Rgb,
+    now: Instant,
+}
+
+impl Marks {
+    fn thickness(&self) -> f32 {
+        (2.0 * self.scale.max(0.5)).max(1.0)
     }
-    let now = Instant::now();
-    let color = mix(c1, c2, 0.5);
-    let thickness = (2.0 * scale.max(0.5)).max(1.0);
-    for ripple in ripples {
-        let Some((radius, alpha)) = ripple_shape(now.duration_since(ripple.at), motion, scale)
-        else {
-            continue;
+
+    /// The part of the bitmap this ripple touches now, or None when it faded or lies outside.
+    fn area(&self, ripple: &Ripple, bw: i32, bh: i32) -> Option<Area> {
+        let (radius, _) =
+            ripple_shape(self.now.duration_since(ripple.at), self.motion, self.scale)?;
+        let cx = (ripple.x - self.origin.0) as f32;
+        let cy = (ripple.y - self.origin.1) as f32;
+        let reach = radius + self.thickness() + 1.0;
+        let area = Area {
+            left: ((cx - reach).floor() as i32).max(0),
+            top: ((cy - reach).floor() as i32).max(0),
+            right: ((cx + reach).ceil() as i32 + 1).min(bw),
+            bottom: ((cy + reach).ceil() as i32 + 1).min(bh),
         };
-        let cx = (ripple.x - origin.0) as f32;
-        let cy = (ripple.y - origin.1) as f32;
-        let reach = radius + thickness + 1.0;
-        let x_lo = ((cx - reach).floor() as i32).max(0);
-        let x_hi = ((cx + reach).ceil() as i32).min(bw - 1);
-        let y_lo = ((cy - reach).floor() as i32).max(0);
-        let y_hi = ((cy + reach).ceil() as i32).min(bh - 1);
-        for y in y_lo..=y_hi {
-            let dy = y as f32 + 0.5 - cy;
-            let row = unsafe { bits.add((y * bw) as usize) };
-            for x in x_lo..=x_hi {
-                let dx = x as f32 + 0.5 - cx;
-                let dist = dx.hypot(dy);
-                let off = (dist - radius).abs();
-                let band = thickness * 0.5 + 0.5;
-                if off > band {
-                    continue;
-                }
-                let a = alpha * (1.0 - off / band).clamp(0.0, 1.0);
-                if a <= 0.0 {
-                    continue;
-                }
-                // Source-over onto the halo pixel (both premultiplied BGRA).
-                let dst = unsafe { row.add(x as usize).read() };
-                let keep = 1.0 - a;
-                let channel = |value: u8, shift: u32| {
-                    let back = ((dst >> shift) & 0xff) as f32;
-                    ((value as f32 * a + back * keep).round().clamp(0.0, 255.0)) as u32
-                };
-                let new_alpha = ((a * 255.0 + ((dst >> 24) & 0xff) as f32 * keep).round())
-                    .clamp(0.0, 255.0) as u32;
-                unsafe {
-                    row.add(x as usize).write(
-                        (new_alpha << 24)
-                            | (channel(color.r, 16) << 16)
-                            | (channel(color.g, 8) << 8)
-                            | channel(color.b, 0),
-                    );
-                }
+        (area.left < area.right && area.top < area.bottom).then_some(area)
+    }
+}
+
+/// Draws the ripples over the halo and returns the pixels they covered.
+fn stamp_ripples(bits: *mut u32, bw: i32, bh: i32, ripples: &[Ripple], marks: Marks) -> Vec<Stamp> {
+    // Every copy is taken before anything is drawn, so overlapping ripples each keep clean pixels.
+    let drawn: Vec<(&Ripple, Area)> = ripples
+        .iter()
+        .filter_map(|ripple| marks.area(ripple, bw, bh).map(|area| (ripple, area)))
+        .collect();
+    let stamps = drawn
+        .iter()
+        .map(|(_, area)| {
+            let width = (area.right - area.left) as usize;
+            let mut under = Vec::with_capacity(width * (area.bottom - area.top) as usize);
+            for y in area.top..area.bottom {
+                let row = unsafe { bits.add(y as usize * bw as usize + area.left as usize) };
+                under.extend_from_slice(unsafe { std::slice::from_raw_parts(row, width) });
+            }
+            Stamp { area: *area, under }
+        })
+        .collect();
+    for (ripple, area) in drawn {
+        paint_ripple(bits, bw, ripple, area, marks);
+    }
+    stamps
+}
+
+/// Puts back what the ripples covered and says which parts of the bitmap changed.
+fn unstamp(bits: *mut u32, bw: i32, stamps: &mut Vec<Stamp>) -> Vec<Area> {
+    stamps
+        .drain(..)
+        .map(|stamp| {
+            let area = stamp.area;
+            let width = (area.right - area.left) as usize;
+            for (line, y) in stamp.under.chunks_exact(width).zip(area.top..area.bottom) {
+                let row = unsafe { bits.add(y as usize * bw as usize + area.left as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(line.as_ptr(), row, width) };
+            }
+            area
+        })
+        .collect()
+}
+
+fn paint_ripple(bits: *mut u32, bw: i32, ripple: &Ripple, area: Area, marks: Marks) {
+    let Some((radius, alpha)) = ripple_shape(
+        marks.now.duration_since(ripple.at),
+        marks.motion,
+        marks.scale,
+    ) else {
+        return;
+    };
+    let color = marks.color;
+    let cx = (ripple.x - marks.origin.0) as f32;
+    let cy = (ripple.y - marks.origin.1) as f32;
+    let band = marks.thickness() * 0.5 + 0.5;
+    for y in area.top..area.bottom {
+        let dy = y as f32 + 0.5 - cy;
+        let row = unsafe { bits.add(y as usize * bw as usize) };
+        for x in area.left..area.right {
+            let dx = x as f32 + 0.5 - cx;
+            let off = (dx.hypot(dy) - radius).abs();
+            if off > band {
+                continue;
+            }
+            let a = alpha * (1.0 - off / band).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            // Source-over onto the halo pixel (both premultiplied BGRA).
+            let dst = unsafe { row.add(x as usize).read() };
+            let keep = 1.0 - a;
+            let channel = |value: u8, shift: u32| {
+                let back = ((dst >> shift) & 0xff) as f32;
+                ((value as f32 * a + back * keep).round().clamp(0.0, 255.0)) as u32
+            };
+            let new_alpha =
+                ((a * 255.0 + ((dst >> 24) & 0xff) as f32 * keep).round()).clamp(0.0, 255.0) as u32;
+            unsafe {
+                row.add(x as usize).write(
+                    (new_alpha << 24)
+                        | (channel(color.r, 16) << 16)
+                        | (channel(color.g, 8) << 8)
+                        | channel(color.b, 0),
+                );
             }
         }
     }
@@ -817,8 +1013,10 @@ struct Config {
     control_path: Option<String>,
     /// Esc-twice-to-stop hook (off with `--no-esc-stop` or `CUA_HALO_ESC_STOP=0`).
     esc_stop: bool,
-    /// Real-mouse-move PAUSE hook (off with `CUA_HALO_YIELD=0`).
+    /// Real-mouse-move PAUSE hook. Off unless `CUA_HALO_YIELD=1` or the proxy asks for it (`Y`).
     yield_enabled: bool,
+    /// `CUA_HALO_YIELD=0`: off even when the proxy asks.
+    yield_refused: bool,
 }
 
 /// What the halo is doing. Visibility and opacity are one value, so "shown at 0" and
@@ -877,6 +1075,7 @@ struct Overlay {
     mem_dc: ffi::HDC,
     bitmap: ffi::HBITMAP,
     old_bitmap: ffi::HGDIOBJ,
+    bits: *mut u32,
     bmp_w: i32,
     bmp_h: i32,
     maximized: bool,
@@ -887,6 +1086,9 @@ struct Overlay {
     proc_names: HashMap<u32, String>,
     // Click ripples waiting to fade, drawn into the halo bitmap while they live.
     ripples: Vec<Ripple>,
+    stamps: Vec<Stamp>,
+    // The hooks that report the target window's moves, limited to its process.
+    win_hooks: Vec<ffi::HWINEVENTHOOK>,
     // The scaled glow (px) and scale the current bitmap was rendered with.
     glow: i32,
     scale: f32,
@@ -907,29 +1109,6 @@ impl Overlay {
             unsafe { ffi::SetWindowDisplayAffinity(hwnd, ffi::WDA_EXCLUDEFROMCAPTURE) };
         }
 
-        // Window moves arrive as events instead of being guessed at 30 fps: the callback only
-        // sets a flag and the loop re-places the halo on its next iteration.
-        let mut hooks = 0;
-        unsafe {
-            for event in [
-                ffi::EVENT_OBJECT_LOCATIONCHANGE,
-                ffi::EVENT_OBJECT_SHOW,
-                ffi::EVENT_OBJECT_HIDE,
-            ] {
-                let hook = ffi::SetWinEventHook(
-                    event,
-                    event,
-                    std::ptr::null_mut(),
-                    Some(window_event),
-                    0,
-                    0,
-                    ffi::WINEVENT_OUTOFCONTEXT | ffi::WINEVENT_SKIPOWNPROCESS,
-                );
-                if !hook.is_null() {
-                    hooks += 1;
-                }
-            }
-        }
         let overlay = Overlay {
             hwnd,
             self_pid: std::process::id(),
@@ -943,6 +1122,7 @@ impl Overlay {
             mem_dc: std::ptr::null_mut(),
             bitmap: std::ptr::null_mut(),
             old_bitmap: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
             bmp_w: 0,
             bmp_h: 0,
             maximized: false,
@@ -952,16 +1132,17 @@ impl Overlay {
             last_rect: ffi::RECT::default(),
             proc_names: HashMap::new(),
             ripples: Vec::new(),
+            stamps: Vec::new(),
+            win_hooks: Vec::new(),
             glow: GLOW_OUT as i32,
             scale: 1.0,
             last_z_after: 0,
             z_placed: false,
         };
         overlay.log(&format!(
-            "started: dpi-awareness={} dpi={} hooks={} motion={}",
+            "started: dpi-awareness={} dpi={} motion={}",
             aware,
             unsafe { ffi::GetDpiForWindow(hwnd) },
-            hooks,
             overlay.cfg.motion
         ));
         Some(overlay)
@@ -981,6 +1162,50 @@ impl Overlay {
         }
     }
 
+    /// Follows another window (0 for none). Its moves arrive as events instead of being guessed at
+    /// 30 fps: the callback only sets a flag and the loop re-places the halo on its next frame.
+    fn follow(&mut self, hwnd: isize) {
+        if hwnd == self.resolved {
+            return;
+        }
+        self.resolved = hwnd;
+        self.z_placed = false;
+        RESOLVED_HWND.store(hwnd, Ordering::Relaxed);
+        for hook in self.win_hooks.drain(..) {
+            unsafe { ffi::UnhookWinEvent(hook) };
+        }
+        if hwnd == 0 {
+            return;
+        }
+        let mut pid = 0u32;
+        unsafe { ffi::GetWindowThreadProcessId(hwnd as ffi::HWND, &mut pid) };
+        if pid == 0 {
+            return;
+        }
+        for (first, last) in [
+            (ffi::EVENT_OBJECT_SHOW, ffi::EVENT_OBJECT_HIDE),
+            (
+                ffi::EVENT_OBJECT_LOCATIONCHANGE,
+                ffi::EVENT_OBJECT_LOCATIONCHANGE,
+            ),
+        ] {
+            let hook = unsafe {
+                ffi::SetWinEventHook(
+                    first,
+                    last,
+                    std::ptr::null_mut(),
+                    Some(window_event),
+                    pid,
+                    0,
+                    ffi::WINEVENT_OUTOFCONTEXT | ffi::WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if !hook.is_null() {
+                self.win_hooks.push(hook);
+            }
+        }
+    }
+
     fn command(&mut self, line: &str) {
         let line = line.trim();
         if line.is_empty() {
@@ -994,15 +1219,14 @@ impl Overlay {
                     "target hwnd={} pid={} app={:?} window={:?}",
                     target.hwnd, target.pid, target.app, target.window
                 ));
-                self.target = if target.is_empty() {
-                    None
-                } else {
-                    Some(target)
-                };
-                self.resolved = 0;
-                RESOLVED_HWND.store(0, Ordering::Relaxed);
-                self.z_placed = false;
-                self.last_resolve = None;
+                // The plugin and the proxy both repeat the target of every call; only a new one
+                // moves the halo.
+                if self.target.as_ref() != Some(&target) {
+                    self.target = (!target.is_empty()).then_some(target);
+                    self.follow(0);
+                    self.last_resolve = None;
+                    self.proc_names.clear();
+                }
                 self.touch();
             }
             "A" => self.touch(),
@@ -1031,12 +1255,11 @@ impl Overlay {
             }
             "H" => {
                 self.target = None;
-                self.resolved = 0;
-                RESOLVED_HWND.store(0, Ordering::Relaxed);
-                self.z_placed = false;
+                self.follow(0);
                 self.ripples.clear();
                 self.last_activity = None;
             }
+            "Y" => self.cfg.yield_enabled = !self.cfg.yield_refused,
             _ => {}
         }
     }
@@ -1048,8 +1271,8 @@ impl Overlay {
     }
 
     /// One frame: resolve the target, decide visibility, paint or move. Returns how long the
-    /// caller may sleep before the next one, longer while there is nothing to draw.
-    fn tick(&mut self) -> Duration {
+    /// caller may sleep before the next one, or None while nothing changes until a command comes.
+    fn tick(&mut self) -> Option<Duration> {
         let now = Instant::now();
         let idle = Duration::from_millis(self.cfg.idle_ms);
         let idle_ms = self.cfg.idle_ms as f32;
@@ -1074,11 +1297,10 @@ impl Overlay {
                         > 500);
             if stale {
                 let before = self.resolved;
-                self.resolved = self.resolve();
-                RESOLVED_HWND.store(self.resolved, Ordering::Relaxed);
+                let resolved = self.resolve();
+                self.follow(resolved);
                 self.last_resolve = Some(now);
                 if self.resolved != before {
-                    self.z_placed = false;
                     self.log(&format!("resolved -> hwnd {}", self.resolved));
                 }
             }
@@ -1136,20 +1358,17 @@ impl Overlay {
                     unsafe { ffi::ShowWindow(self.hwnd, ffi::SW_HIDE) };
                 }
                 if !active {
-                    // The idle fade is a goodbye, not a pause: forget the target so the
-                    // hidden loop polls at the slow rate and never resurrects it.
-                    self.target = None;
-                    self.resolved = 0;
-                    RESOLVED_HWND.store(0, Ordering::Relaxed);
-                    self.z_placed = false;
+                    // The idle fade is a goodbye, not a pause: forget the target, so a bare
+                    // activity line never resurrects it. The next `T` brings the halo back.
+                    if self.target.take().is_some() {
+                        say("idle");
+                    }
+                    self.follow(0);
                     self.ripples.clear();
+                    return None;
                 }
-                // Idle is cheap: poll rarely, the window hook says when to hurry.
-                return if self.target.is_some() {
-                    Duration::from_millis(120)
-                } else {
-                    Duration::from_millis(250)
-                };
+                // The target is minimised, cloaked or not there yet: look again shortly.
+                return Some(Duration::from_millis(120));
             }
             Phase::Shown { alpha } => alpha,
         };
@@ -1157,7 +1376,7 @@ impl Overlay {
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
         if w <= 0 || h <= 0 {
-            return Duration::from_millis(120);
+            return Some(Duration::from_millis(120));
         }
 
         let maximized = is_zoomed(self.resolved);
@@ -1168,9 +1387,8 @@ impl Overlay {
             || h + 2 * glow != self.bmp_h
             || maximized != self.maximized
             || (scale - self.scale).abs() > 0.01
-            || !self.ripples.is_empty()
         {
-            self.render(w, h, maximized, scale, (rect.left - glow, rect.top - glow));
+            self.render(w, h, maximized, scale);
             fresh = true;
             self.log(&format!(
                 "frame {}x{} at {},{} target dpi={}",
@@ -1187,6 +1405,12 @@ impl Overlay {
             x: rect.left - self.glow,
             y: rect.top - self.glow,
         };
+        let dirty = self.draw_ripples((dst.x, dst.y), now);
+        if fresh && !self.bits.is_null() {
+            if let Some(path) = self.cfg.dump.take() {
+                dump_bitmap(self.bits, self.bmp_w, self.bmp_h, &path);
+            }
+        }
         let a8 = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
         let blend = ffi::BLENDFUNCTION {
             blend_op: 0,
@@ -1217,6 +1441,11 @@ impl Overlay {
                 ffi::ReleaseDC(std::ptr::null_mut(), screen);
                 self.uploaded = ok != 0;
                 ok
+            } else if !dirty.is_empty() {
+                let ok = self.upload(&dst, &blend, &dirty);
+                // A host that refuses a partial update gets the whole bitmap next frame.
+                self.uploaded = ok;
+                ok as i32
             } else if a8 != self.last_alpha || self.last_pos != (dst.x, dst.y) {
                 // Cheap path: move or change opacity without re-sending pixels.
                 ffi::UpdateLayeredWindow(
@@ -1258,16 +1487,76 @@ impl Overlay {
         self.place_above();
         if matches!(transition, Some(Transition::Show)) {
             unsafe { ffi::ShowWindow(self.hwnd, ffi::SW_SHOWNOACTIVATE) };
+            say("shown");
         }
 
-        if self.cfg.motion {
-            Duration::from_millis(33)
+        Some(Duration::from_millis(if self.cfg.motion {
+            33
         } else {
-            Duration::from_millis(120)
-        }
+            120
+        }))
     }
 
-    fn render(&mut self, w: i32, h: i32, maximized: bool, scale: f32, origin: (i32, i32)) {
+    /// Redraws the click ripples over the finished halo and returns the parts that changed, the
+    /// last frame's among them, so a ripple that ended leaves nothing behind.
+    fn draw_ripples(&mut self, origin: (i32, i32), now: Instant) -> Vec<Area> {
+        if self.bits.is_null() || (self.ripples.is_empty() && self.stamps.is_empty()) {
+            return Vec::new();
+        }
+        let marks = Marks {
+            origin,
+            scale: self.scale,
+            motion: self.cfg.motion,
+            color: mix(self.cfg.color, self.cfg.color2, 0.5),
+            now,
+        };
+        // A fixed ring (reduced motion) that has not moved is already on screen.
+        if !marks.motion
+            && self.ripples.len() == self.stamps.len()
+            && self
+                .ripples
+                .iter()
+                .zip(&self.stamps)
+                .all(|(r, s)| marks.area(r, self.bmp_w, self.bmp_h) == Some(s.area))
+        {
+            return Vec::new();
+        }
+        let before = unstamp(self.bits, self.bmp_w, &mut self.stamps);
+        self.stamps = stamp_ripples(self.bits, self.bmp_w, self.bmp_h, &self.ripples, marks);
+        merge_areas(before.into_iter().chain(self.stamps.iter().map(|s| s.area)))
+    }
+
+    /// Sends only `dirty` to the screen.
+    fn upload(&self, dst: &ffi::POINT, blend: &ffi::BLENDFUNCTION, dirty: &[Area]) -> bool {
+        let size = ffi::SIZE {
+            cx: self.bmp_w,
+            cy: self.bmp_h,
+        };
+        let src = ffi::POINT::default();
+        dirty.iter().all(|area| {
+            let rect = ffi::RECT {
+                left: area.left,
+                top: area.top,
+                right: area.right,
+                bottom: area.bottom,
+            };
+            let info = ffi::UPDATELAYEREDWINDOWINFO {
+                cb_size: std::mem::size_of::<ffi::UPDATELAYEREDWINDOWINFO>() as u32,
+                hdc_dst: std::ptr::null_mut(),
+                dst,
+                size: &size,
+                hdc_src: self.mem_dc,
+                src: &src,
+                key: 0,
+                blend,
+                flags: ffi::ULW_ALPHA,
+                dirty: &rect,
+            };
+            unsafe { ffi::UpdateLayeredWindowIndirect(self.hwnd, &info) != 0 }
+        })
+    }
+
+    fn render(&mut self, w: i32, h: i32, maximized: bool, scale: f32) {
         self.free_bitmap();
         self.uploaded = false;
         self.maximized = maximized;
@@ -1305,6 +1594,7 @@ impl Overlay {
                 return;
             }
             self.old_bitmap = ffi::SelectObject(self.mem_dc, self.bitmap);
+            self.bits = bits as *mut u32;
             paint(
                 bits as *mut u32,
                 self.bmp_w,
@@ -1329,21 +1619,6 @@ impl Overlay {
                     self.cfg.color2,
                 );
             }
-            // Ripples last, so a click mark reads over the label as well as the edge.
-            paint_ripples(
-                bits as *mut u32,
-                self.bmp_w,
-                self.bmp_h,
-                &self.ripples,
-                origin,
-                scale,
-                self.cfg.motion,
-                self.cfg.color,
-                self.cfg.color2,
-            );
-            if let Some(path) = self.cfg.dump.take() {
-                dump_bitmap(bits as *const u32, self.bmp_w, self.bmp_h, &path);
-            }
         }
     }
 
@@ -1359,6 +1634,8 @@ impl Overlay {
                 self.bitmap = std::ptr::null_mut();
             }
         }
+        self.bits = std::ptr::null_mut();
+        self.stamps.clear();
         self.bmp_w = 0;
         self.bmp_h = 0;
     }
@@ -1604,26 +1881,20 @@ unsafe extern "system" fn window_proc(
 /// cleared by the loop, so one burst of events costs one extra frame, not one per event.
 static MOVED: AtomicBool = AtomicBool::new(false);
 
-/// The target window the overlay currently follows (0 when none). The global window hooks
-/// report every window on the desktop; only this one's events may hurry the loop.
+/// The target window the overlay currently follows (0 when none). The window hooks report every
+/// window of its process; only this one's events may hurry the loop.
 static RESOLVED_HWND: AtomicIsize = AtomicIsize::new(0);
 
 unsafe extern "system" fn window_event(
     hwnd: ffi::HWND,
-    event: u32,
-    _object: i32,
+    _event: u32,
+    object: i32,
     _child: i32,
     _thread: u32,
     _time: u32,
 ) {
     let resolved = RESOLVED_HWND.load(Ordering::Relaxed);
-    if resolved == 0 || hwnd as isize != resolved {
-        return;
-    }
-    if event == ffi::EVENT_OBJECT_LOCATIONCHANGE
-        || event == ffi::EVENT_OBJECT_SHOW
-        || event == ffi::EVENT_OBJECT_HIDE
-    {
+    if resolved != 0 && hwnd as isize == resolved && object == ffi::OBJID_WINDOW {
         MOVED.store(true, Ordering::Relaxed);
     }
 }
@@ -1676,6 +1947,135 @@ fn create_window() -> Option<ffi::HWND> {
 
 // ---------------------------------------------------------------------------------------------
 // Main
+
+/// The event the main loop sleeps on (0 before main creates it).
+static WAKE: AtomicIsize = AtomicIsize::new(0);
+
+fn wake() {
+    let event = WAKE.load(Ordering::Relaxed);
+    if event != 0 {
+        unsafe { ffi::SetEvent(event as ffi::HANDLE) };
+    }
+}
+
+/// Hands one line to the main loop and wakes it. False once the loop is gone.
+fn post(tx: &mpsc::Sender<String>, line: String) -> bool {
+    let sent = tx.send(line).is_ok();
+    wake();
+    sent
+}
+
+/// Tells the plugin what became of the halo. Nobody has to be listening.
+fn say(word: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{word}");
+    let _ = out.flush();
+}
+
+/// Sleeps until a frame is due, a command arrives or a window message does.
+struct Pacer {
+    wake: ffi::HANDLE,
+    /// The system tick is 15.6 ms, too coarse for a steady 33 ms frame. Null on a Windows without
+    /// high-resolution timers, where the wait falls back to that tick.
+    timer: ffi::HANDLE,
+}
+
+impl Pacer {
+    fn new() -> Pacer {
+        unsafe {
+            let wake = ffi::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            WAKE.store(wake as isize, Ordering::Relaxed);
+            Pacer {
+                wake,
+                timer: ffi::CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ffi::CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    ffi::TIMER_ALL_ACCESS,
+                ),
+            }
+        }
+    }
+
+    fn wait(&self, due: Option<Instant>) {
+        let handles = [self.wake, self.timer];
+        let mut count = 1;
+        let mut millis = ffi::INFINITE;
+        if let Some(due) = due {
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            // Negative: relative, in units of 100 ns.
+            let ticks = -((left.as_nanos() / 100).max(1) as i64);
+            let armed = !self.timer.is_null()
+                && unsafe {
+                    ffi::SetWaitableTimer(
+                        self.timer,
+                        &ticks,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    )
+                } != 0;
+            if armed {
+                count = 2;
+            } else {
+                millis = left.as_millis().max(1) as u32;
+            }
+        }
+        unsafe {
+            ffi::MsgWaitForMultipleObjectsEx(
+                count,
+                handles.as_ptr(),
+                millis,
+                ffi::QS_ALLINPUT,
+                ffi::MWMO_INPUTAVAILABLE,
+            );
+        }
+    }
+}
+
+/// Waits for changes to the files of one folder.
+struct FolderWatch(ffi::HANDLE);
+
+impl FolderWatch {
+    fn new(file: &str) -> FolderWatch {
+        let folder = std::path::Path::new(file)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".to_string());
+        FolderWatch(unsafe {
+            ffi::FindFirstChangeNotificationW(
+                wide(&folder).as_ptr(),
+                0,
+                ffi::FILE_NOTIFY_CHANGE_FILE_NAME
+                    | ffi::FILE_NOTIFY_CHANGE_SIZE
+                    | ffi::FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+        })
+    }
+
+    /// Returns after a change. A folder that cannot be watched is read every 80 ms instead.
+    fn wait(&mut self) {
+        if self.0 as isize == ffi::INVALID_HANDLE_VALUE || self.0.is_null() {
+            std::thread::sleep(Duration::from_millis(80));
+            return;
+        }
+        unsafe {
+            // Armed again before the caller reads, so a write during that read is not missed.
+            if ffi::WaitForSingleObject(self.0, ffi::INFINITE) != 0
+                || ffi::FindNextChangeNotification(self.0) == 0
+            {
+                ffi::FindCloseChangeNotification(self.0);
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+}
 
 /// Drains every complete line from `buffer`, leaving any partial tail (including half a
 /// multi-byte character, whose bytes never contain '\n') buffered for the next chunk. The feed
@@ -1739,16 +2139,17 @@ fn recent_state_line(path: &str) -> Option<String> {
 fn tail_feed(tx: mpsc::Sender<String>, path: String) {
     use std::io::{Read, Seek, SeekFrom};
     std::thread::spawn(move || {
+        let mut watch = FolderWatch::new(&path);
         let replay = recent_state_line(&path);
         let mut offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if let Some(line) = replay {
-            if tx.send(line).is_err() {
+            if !post(&tx, line) {
                 return;
             }
         }
         let mut pending: Vec<u8> = Vec::new();
         loop {
-            std::thread::sleep(Duration::from_millis(80));
+            watch.wait();
             let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
                 continue;
             };
@@ -1772,7 +2173,7 @@ fn tail_feed(tx: mpsc::Sender<String>, path: String) {
             offset += chunk.len() as u64;
             pending.extend_from_slice(&chunk);
             for line in pop_lines(&mut pending) {
-                if tx.send(line).is_err() {
+                if !post(&tx, line) {
                     return;
                 }
             }
@@ -1795,14 +2196,14 @@ fn read_commands(feed: Option<String>) -> Receiver<String> {
                 Ok(0) => break,
                 Ok(_) => {
                     let text = line.trim_start_matches(['\u{feff}', '\u{fffe}']).trim_end();
-                    if tx.send(text.to_string()).is_err() {
+                    if !post(&tx, text.to_string()) {
                         break;
                     }
                 }
                 Err(_) => break,
             }
         }
-        let _ = tx.send("Q".to_string());
+        post(&tx, "Q".to_string());
     });
     rx
 }
@@ -1810,19 +2211,32 @@ fn read_commands(feed: Option<String>) -> Receiver<String> {
 // ---------------------------------------------------------------------------------------------
 // Skydive hooks: Esc twice stops, real mouse movement pauses
 //
-// A WH_KEYBOARD_LL / WH_MOUSE_LL pair on its own thread with a message loop. Injected events
-// (the agent's own synthetic input) are ignored, and nothing is recorded while the halo is not
-// visible. STOP asks the main loop to hide; PAUSE only tells the proxy to wait a beat.
+// A WH_KEYBOARD_LL / WH_MOUSE_LL pair on its own thread with a message loop, installed only while
+// the halo is on screen: every key and mouse event of the system waits for them. Injected events
+// (the agent's own synthetic input) are ignored. STOP asks the main loop to hide; PAUSE only tells
+// the proxy to wait a beat. The callbacks never touch the disk: another thread writes the lines.
 
 /// True while the halo is drawn over a target; the hooks stay silent otherwise.
 static HALO_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// Set by the keyboard hook on a double Esc; consumed by the main loop, which hides the halo.
 static ESC_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// GetTickCount64 stamps of the last real Esc and the last PAUSE line written (0 = none).
-static LAST_ESC_TICK: AtomicU64 = AtomicU64::new(0);
-static LAST_PAUSE_TICK: AtomicU64 = AtomicU64::new(0);
-/// control.txt next to the feed file, set once by the hook thread before installing anything.
-static CONTROL_PATH: OnceLock<String> = OnceLock::new();
+/// Where the hooks hand their lines over, set once by `start_control`.
+static CONTROL: OnceLock<mpsc::Sender<(&'static str, u128)>> = OnceLock::new();
+
+/// Which hooks should be installed, sent to the hook thread as the message's wparam.
+const WM_HOOKS: u32 = ffi::WM_APP + 1;
+const HOOK_ESC: usize = 1;
+const HOOK_MOUSE: usize = 2;
+
+/// The proxy reads recent lines only; past this size the file keeps its last ones.
+const CONTROL_LIMIT: u64 = 8 * 1024;
+const CONTROL_LINES: usize = 32;
+
+thread_local! {
+    // Only the hook thread runs the callbacks.
+    static ESC: RefCell<EscKey> = const { RefCell::new(EscKey { held: false, last: 0 }) };
+    static LAST_PAUSE: RefCell<u64> = const { RefCell::new(0) };
+}
 
 fn unix_ms_now() -> u128 {
     SystemTime::now()
@@ -1835,21 +2249,82 @@ fn control_line(kind: &str, unix_ms: u128) -> String {
     format!("{kind}\t{unix_ms}")
 }
 
-fn append_control(kind: &str) {
+fn append_control(path: &str, line: &str) {
     use std::io::Write;
-    let Some(path) = CONTROL_PATH.get() else {
-        return;
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-    {
-        let _ = writeln!(file, "{}", control_line(kind, unix_ms_now()));
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{line}");
+    let long = file.metadata().is_ok_and(|m| m.len() > CONTROL_LIMIT);
+    drop(file);
+    if !long {
+        return;
+    }
+    // Swapped in whole, so the proxy never reads half a file.
+    if let Ok(text) = std::fs::read_to_string(path) {
+        let next = format!("{path}.new");
+        if std::fs::write(&next, last_lines(&text, CONTROL_LINES)).is_ok()
+            && std::fs::rename(&next, path).is_err()
+        {
+            let _ = std::fs::remove_file(&next);
+        }
     }
 }
 
-/// Two real Esc presses less than a second apart (monotonic tick stamps).
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let mut out = lines[lines.len().saturating_sub(count)..].join("\n");
+    out.push('\n');
+    out
+}
+
+/// Starts the thread that writes the hooks' lines to `path`.
+fn start_control(path: String) {
+    let (tx, rx) = mpsc::channel::<(&'static str, u128)>();
+    if CONTROL.set(tx).is_ok() {
+        std::thread::spawn(move || {
+            for (kind, at) in rx {
+                append_control(&path, &control_line(kind, at));
+            }
+        });
+    }
+}
+
+fn record(kind: &'static str) {
+    if let Some(tx) = CONTROL.get() {
+        let _ = tx.send((kind, unix_ms_now()));
+    }
+}
+
+/// The Esc key as the hook sees it.
+struct EscKey {
+    held: bool,
+    /// Tick of the last real press (0 = none).
+    last: u64,
+}
+
+impl EscKey {
+    /// True on the second real press less than a second after the first. A held key repeats its
+    /// key-down, so a press only counts once the key has come up.
+    fn event(&mut self, down: bool, now: u64) -> bool {
+        if !down {
+            self.held = false;
+            return false;
+        }
+        if std::mem::replace(&mut self.held, true) {
+            return false;
+        }
+        let double = esc_is_double(self.last, now);
+        self.last = if double { 0 } else { now };
+        double
+    }
+}
+
+/// Two presses less than a second apart (monotonic tick stamps).
 fn esc_is_double(previous: u64, now: u64) -> bool {
     previous != 0 && now >= previous && now - previous < 1000
 }
@@ -1864,19 +2339,23 @@ unsafe extern "system" fn keyboard_hook(
     wparam: ffi::WPARAM,
     lparam: ffi::LPARAM,
 ) -> ffi::LRESULT {
-    if code == ffi::HC_ACTION
-        && (wparam as u32 == ffi::WM_KEYDOWN || wparam as u32 == ffi::WM_SYSKEYDOWN)
-        && HALO_VISIBLE.load(Ordering::Relaxed)
-    {
+    if code == ffi::HC_ACTION {
         let info = &*(lparam as *const ffi::KBDLLHOOKSTRUCT);
-        if info.flags & ffi::LLKHF_INJECTED == 0 && info.vk_code == ffi::VK_ESCAPE {
+        let down = match wparam as u32 {
+            ffi::WM_KEYDOWN | ffi::WM_SYSKEYDOWN => Some(true),
+            ffi::WM_KEYUP | ffi::WM_SYSKEYUP => Some(false),
+            _ => None,
+        };
+        if let Some(down) =
+            down.filter(|_| info.flags & ffi::LLKHF_INJECTED == 0 && info.vk_code == ffi::VK_ESCAPE)
+        {
             let now = ffi::GetTickCount64();
-            let previous = LAST_ESC_TICK.swap(now, Ordering::Relaxed);
-            if esc_is_double(previous, now) {
-                append_control("STOP");
-                LAST_ESC_TICK.store(0, Ordering::Relaxed);
-                HALO_VISIBLE.store(false, Ordering::Relaxed);
+            if ESC.with_borrow_mut(|esc| esc.event(down, now))
+                && HALO_VISIBLE.swap(false, Ordering::Relaxed)
+            {
+                record("STOP");
                 ESC_STOP_REQUESTED.store(true, Ordering::Relaxed);
+                wake();
             }
         }
     }
@@ -1895,49 +2374,103 @@ unsafe extern "system" fn mouse_hook(
         let info = &*(lparam as *const ffi::MSLLHOOKSTRUCT);
         if info.flags & ffi::LLMHF_INJECTED == 0 {
             let now = ffi::GetTickCount64();
-            if pause_due(LAST_PAUSE_TICK.load(Ordering::Relaxed), now) {
-                LAST_PAUSE_TICK.store(now, Ordering::Relaxed);
-                append_control("PAUSE");
-            }
+            LAST_PAUSE.with_borrow_mut(|last| {
+                if pause_due(*last, now) {
+                    *last = now;
+                    record("PAUSE");
+                }
+            });
         }
     }
     ffi::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-fn hook_thread(control_path: Option<String>, esc_stop: bool, yield_enabled: bool) {
-    if let Some(path) = control_path {
-        let _ = CONTROL_PATH.set(path);
-    }
-    if CONTROL_PATH.get().is_none() {
-        return;
-    }
+/// Installs and removes the hooks on the thread that runs them.
+fn hook_thread(ready: mpsc::Sender<u32>) {
     unsafe {
-        let module = ffi::GetModuleHandleW(std::ptr::null());
-        let keyboard = if esc_stop {
-            ffi::SetWindowsHookExW(ffi::WH_KEYBOARD_LL, Some(keyboard_hook), module, 0)
-        } else {
-            std::ptr::null_mut()
-        };
-        let mouse = if yield_enabled {
-            ffi::SetWindowsHookExW(ffi::WH_MOUSE_LL, Some(mouse_hook), module, 0)
-        } else {
-            std::ptr::null_mut()
-        };
-        if keyboard.is_null() && mouse.is_null() {
+        let mut message: ffi::MSG = std::mem::zeroed();
+        // The first look creates this thread's message queue, so nothing posted to it is lost.
+        ffi::PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, 0);
+        if ready.send(ffi::GetCurrentThreadId()).is_err() {
             return;
         }
+        let module = ffi::GetModuleHandleW(std::ptr::null());
+        let mut keyboard: ffi::HHOOK = std::ptr::null_mut();
+        let mut mouse: ffi::HHOOK = std::ptr::null_mut();
         // Low-level hooks are dispatched by this thread's message loop; the process exit on
-        // quit takes the thread with it, so the loop only ends on WM_QUIT or error.
-        let mut message: ffi::MSG = std::mem::zeroed();
+        // quit takes the thread and its hooks with it.
         while ffi::GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            if message.message == WM_HOOKS {
+                if keyboard.is_null() && message.wparam & HOOK_ESC != 0 {
+                    ESC.replace(EscKey {
+                        held: false,
+                        last: 0,
+                    });
+                }
+                set_hook(
+                    &mut keyboard,
+                    message.wparam & HOOK_ESC != 0,
+                    ffi::WH_KEYBOARD_LL,
+                    keyboard_hook,
+                    module,
+                );
+                set_hook(
+                    &mut mouse,
+                    message.wparam & HOOK_MOUSE != 0,
+                    ffi::WH_MOUSE_LL,
+                    mouse_hook,
+                    module,
+                );
+                continue;
+            }
             ffi::TranslateMessage(&message);
             ffi::DispatchMessageW(&message);
         }
-        if !keyboard.is_null() {
-            ffi::UnhookWindowsHookEx(keyboard);
+    }
+}
+
+unsafe fn set_hook(
+    hook: &mut ffi::HHOOK,
+    wanted: bool,
+    id: i32,
+    callback: ffi::HOOKPROC,
+    module: ffi::HINSTANCE,
+) {
+    if wanted && hook.is_null() {
+        *hook = ffi::SetWindowsHookExW(id, Some(callback), module, 0);
+    } else if !wanted && !hook.is_null() {
+        ffi::UnhookWindowsHookEx(*hook);
+        *hook = std::ptr::null_mut();
+    }
+}
+
+/// Which hooks the halo needs right now.
+fn wanted_hooks(visible: bool, esc_stop: bool, yield_enabled: bool) -> usize {
+    if !visible {
+        return 0;
+    }
+    (if esc_stop { HOOK_ESC } else { 0 }) | (if yield_enabled { HOOK_MOUSE } else { 0 })
+}
+
+/// The main loop's side of the hook thread, which starts with the first hook.
+#[derive(Default)]
+struct Hooks {
+    thread: u32,
+    installed: usize,
+}
+
+impl Hooks {
+    fn set(&mut self, wanted: usize) {
+        if wanted == self.installed {
+            return;
         }
-        if !mouse.is_null() {
-            ffi::UnhookWindowsHookEx(mouse);
+        if self.thread == 0 {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || hook_thread(tx));
+            self.thread = rx.recv().unwrap_or(0);
+        }
+        if unsafe { ffi::PostThreadMessageW(self.thread, WM_HOOKS, wanted, 0) } != 0 {
+            self.installed = wanted;
         }
     }
 }
@@ -1983,7 +2516,7 @@ fn config() -> Config {
     };
     let esc_stop = !args.iter().any(|a| a == "--no-esc-stop")
         && !env("CUA_HALO_ESC_STOP").is_some_and(|v| v.trim() == "0");
-    let yield_enabled = !env("CUA_HALO_YIELD").is_some_and(|v| v.trim() == "0");
+    let yield_mode = env("CUA_HALO_YIELD").unwrap_or_default();
 
     Config {
         idle_ms,
@@ -1997,13 +2530,15 @@ fn config() -> Config {
         // Filled in by main() from the --feed path: same folder, named control.txt.
         control_path: None,
         esc_stop,
-        yield_enabled,
+        yield_enabled: yield_mode.trim() == "1",
+        yield_refused: yield_mode.trim() == "0",
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let feed_path = arg_value(&args, "--feed");
+    let pacer = Pacer::new();
     let commands = read_commands(feed_path.clone());
     let mut cfg = config();
     cfg.control_path = feed_path.as_deref().and_then(|path| {
@@ -2011,17 +2546,17 @@ fn main() {
             .parent()
             .map(|dir| dir.join("control.txt").to_string_lossy().into_owned())
     });
-    if (cfg.esc_stop || cfg.yield_enabled) && cfg.control_path.is_some() {
-        let control = cfg.control_path.clone();
-        let (esc_stop, yield_enabled) = (cfg.esc_stop, cfg.yield_enabled);
-        std::thread::spawn(move || hook_thread(control, esc_stop, yield_enabled));
-    }
+    let controlled = cfg.control_path.clone().map(start_control).is_some();
     let Some(mut overlay) = Overlay::new(cfg) else {
         return;
     };
     overlay.log("started");
+    let mut hooks = Hooks::default();
+    let mut last_frame: Option<Instant> = None;
+    let mut due: Option<Instant> = None;
 
     loop {
+        let mut changed = false;
         loop {
             match commands.try_recv() {
                 Ok(command) => {
@@ -2031,6 +2566,7 @@ fn main() {
                         return;
                     }
                     overlay.command(&command);
+                    changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -2051,25 +2587,33 @@ fn main() {
         if ESC_STOP_REQUESTED.swap(false, Ordering::Relaxed) {
             // Esc twice: the hook already told the proxy (STOP); hide here as well.
             overlay.command("H");
-            HALO_VISIBLE.store(false, Ordering::Relaxed);
+            say("stopped");
+            changed = true;
         }
+        changed |= MOVED.swap(false, Ordering::Relaxed);
 
-        let moved = MOVED.swap(false, Ordering::Relaxed);
-        let wait = overlay.tick();
-        HALO_VISIBLE.store(
-            matches!(overlay.phase, Phase::Shown { .. }) && overlay.target.is_some(),
-            Ordering::Relaxed,
-        );
-        // A window moved while we were asleep: follow it promptly, but keep a 16 ms floor
-        // between frames so a burst of move events cannot spin the loop.
-        let wait = if moved {
-            Duration::from_millis(16)
-        } else {
-            wait
-        };
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+        let now = Instant::now();
+        if changed {
+            // Draw at once, but keep 16 ms between frames so a burst of events cannot spin the loop.
+            let soonest = last_frame.map_or(now, |at| at + Duration::from_millis(16));
+            due = Some(due.map_or(soonest, |at| at.min(soonest)));
         }
+        if due.is_some_and(|at| at <= now) {
+            let wait = overlay.tick();
+            let done = Instant::now();
+            last_frame = Some(done);
+            due = wait.map(|wait| done + wait);
+            let visible = matches!(overlay.phase, Phase::Shown { .. }) && overlay.target.is_some();
+            HALO_VISIBLE.store(visible, Ordering::Relaxed);
+            if controlled {
+                hooks.set(wanted_hooks(
+                    visible,
+                    overlay.cfg.esc_stop,
+                    overlay.cfg.yield_enabled,
+                ));
+            }
+        }
+        pacer.wait(due);
     }
 }
 
@@ -2191,6 +2735,160 @@ mod tests {
         assert!(!pause_due(1000, 1249));
         assert!(pause_due(1000, 1250));
         assert_eq!(control_line("STOP", 42), "STOP\t42");
+    }
+
+    #[test]
+    fn a_held_esc_is_one_press() {
+        let mut esc = EscKey {
+            held: false,
+            last: 0,
+        };
+        assert!(!esc.event(true, 1000));
+        // Auto-repeat: more key-downs without a key-up.
+        assert!(!esc.event(true, 1500));
+        assert!(!esc.event(true, 1530));
+        assert!(!esc.event(false, 1600));
+        // The second press counts from the first one, not from its repeats.
+        assert!(esc.event(true, 1900));
+        // And that pair is used up.
+        assert!(!esc.event(false, 1950));
+        assert!(!esc.event(true, 2000));
+    }
+
+    #[test]
+    fn hooks_only_run_while_visible_and_the_mouse_one_when_asked() {
+        assert_eq!(wanted_hooks(false, true, true), 0);
+        assert_eq!(wanted_hooks(true, true, false), HOOK_ESC);
+        assert_eq!(wanted_hooks(true, true, true), HOOK_ESC | HOOK_MOUSE);
+        assert_eq!(wanted_hooks(true, false, false), 0);
+    }
+
+    #[test]
+    fn the_control_file_stays_small() {
+        let path = std::env::temp_dir().join(format!(
+            "cua-halo-control-test-{}-{}.txt",
+            std::process::id(),
+            unix_ms_now()
+        ));
+        let text = path.to_string_lossy().into_owned();
+        for index in 0..2000 {
+            append_control(&text, &control_line("PAUSE", 1_000_000_000_000 + index));
+        }
+        append_control(&text, "STOP\t7");
+        let kept = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(kept.len() as u64 <= CONTROL_LIMIT + 32);
+        assert!(kept.ends_with("STOP\t7\n"));
+        assert_eq!(last_lines("a\n\nb\nc\n", 2), "b\nc\n");
+    }
+
+    const C1: Rgb = Rgb {
+        r: 0x7c,
+        g: 0x5c,
+        b: 0xff,
+    };
+    const C2: Rgb = Rgb {
+        r: 0x22,
+        g: 0xd3,
+        b: 0xee,
+    };
+
+    fn halo(width: i32, height: i32, scale: f32, maximized: bool, fill: u32) -> (Vec<u32>, i32) {
+        let glow = (GLOW_OUT * scale).round() as i32;
+        let (bw, bh) = (width + 2 * glow, height + 2 * glow);
+        let mut bits = vec![fill; (bw * bh) as usize];
+        let frame = Frame {
+            width,
+            height,
+            maximized,
+            scale,
+        };
+        paint(bits.as_mut_ptr(), bw, bh, frame, C1, C2);
+        (bits, bw)
+    }
+
+    #[test]
+    fn the_skipped_middle_of_the_window_is_empty() {
+        for (w, h, scale, maximized) in [
+            (800, 600, 1.0, false),
+            (801, 333, 1.25, false),
+            (640, 480, 1.5, true),
+            (121, 121, 2.0, false),
+            (12, 9, 1.0, false),
+            (1, 1, 4.0, false),
+        ] {
+            let glow = GLOW_OUT * scale;
+            let mark = 0x0102_0304;
+            // What paint leaves alone keeps the marker: it must all be deeper than the inner line,
+            // where the shape is empty.
+            let (bits, bw) = halo(w, h, scale, maximized, mark);
+            let deep = INNER * scale;
+            for (index, _) in bits.iter().enumerate().filter(|(_, v)| **v == mark) {
+                let x = (index as i32 % bw) as f32 + 0.5 - glow;
+                let y = (index as i32 / bw) as f32 + 0.5 - glow;
+                let edge = x.min(y).min(w as f32 - x).min(h as f32 - y);
+                let radius = if maximized { 0.0 } else { RADIUS * scale };
+                assert!(edge >= deep.max(radius), "{w}x{h}@{scale}: {x},{y}");
+            }
+        }
+        let (bits, _) = halo(800, 600, 1.0, false, 1);
+        let skipped = bits.iter().filter(|v| **v == 1).count();
+        assert!(skipped > 700 * 500, "only the band is visited: {skipped}");
+    }
+
+    #[test]
+    fn a_ripple_that_ends_leaves_the_halo_as_it_was() {
+        let (clean, bw) = halo(400, 300, 1.0, false, 0);
+        let bh = clean.len() as i32 / bw;
+        let mut bits = clean.clone();
+        let start = Instant::now();
+        let ripple = |x, y| Ripple { x, y, at: start };
+        // Two overlapping, one on the edge, one outside.
+        let ripples = [
+            ripple(60, 60),
+            ripple(70, 64),
+            ripple(26, 100),
+            ripple(5000, 5000),
+        ];
+        let marks = |millis| Marks {
+            origin: (0, 0),
+            scale: 1.0,
+            motion: true,
+            color: mix(C1, C2, 0.5),
+            now: start + Duration::from_millis(millis),
+        };
+        let ptr = bits.as_mut_ptr();
+        let mut stamps = Vec::new();
+        for millis in [0, 200, 400] {
+            unstamp(ptr, bw, &mut stamps);
+            stamps = stamp_ripples(ptr, bw, bh, &ripples, marks(millis));
+            assert_eq!(stamps.len(), 3);
+        }
+        assert!(bits != clean);
+        let ptr = bits.as_mut_ptr();
+        let dirty = unstamp(ptr, bw, &mut stamps);
+        assert_eq!(dirty.len(), 3);
+        assert!(stamp_ripples(ptr, bw, bh, &ripples, marks(600)).is_empty());
+        assert!(bits == clean);
+    }
+
+    #[test]
+    fn dirty_areas_join_only_when_they_overlap() {
+        let area = |left, right| Area {
+            left,
+            top: 0,
+            right,
+            bottom: 10,
+        };
+        assert_eq!(
+            merge_areas([area(0, 10), area(20, 30)]),
+            [area(0, 10), area(20, 30)]
+        );
+        // The third joins the first two.
+        assert_eq!(
+            merge_areas([area(0, 10), area(20, 30), area(5, 25)]),
+            [area(0, 30)]
+        );
     }
 
     #[test]

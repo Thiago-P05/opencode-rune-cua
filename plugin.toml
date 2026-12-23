@@ -1,7 +1,7 @@
 #:schema ../plugin.schema.json
 id = "opencode-rune-cua"
 name = "Computer use"
-version = "0.9.0"
+version = "0.10.0"
 # 1.22: composer.toolbar, titlebar item, composer.add menu, Sessions.SetOwner and the plugin data
 # file API are used behind guards; Process stays the only privileged capability.
 contract = "1.22"

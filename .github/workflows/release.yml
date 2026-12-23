@@ -31,19 +31,14 @@ jobs:
           # Rune plugin and optional Node transport.
           $stage = Join-Path $env:RUNNER_TEMP 'bundle'
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item plugin.toml, init.js, targets.js, LICENSE, README.md, CHANGELOG.md -Destination $stage
+          Copy-Item plugin.toml, app.js, init.js, overlay.js, targets.js, LICENSE, README.md, CHANGELOG.md -Destination $stage
           Copy-Item locales, mcp, skill -Destination $stage -Recurse
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'opencode-rune-cua-bundle.zip'
+          (Get-FileHash 'opencode-rune-cua-bundle.zip' -Algorithm SHA256).Hash |
+            Set-Content 'opencode-rune-cua-bundle.zip.sha256' -Encoding ascii
 
           # Everything tracked, for reading or building.
           git archive --format=zip --output 'opencode-rune-cua-source.zip' HEAD
-
-      - name: Release notes from the changelog
-        shell: bash
-        run: |
-          ver="${GITHUB_REF_NAME#v}"
-          awk -v v="$ver" '{sub(/\r$/,"")} /^## /{on = ($2 == v || $2 == "[" v "]"); next} on' CHANGELOG.md > notes.md
-          grep -q . notes.md || { echo "CHANGELOG.md has no section for $ver"; exit 1; }
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -51,6 +46,6 @@ jobs:
             opencode-rune-cua-overlay.exe
             opencode-rune-cua-overlay.exe.sha256
             opencode-rune-cua-bundle.zip
+            opencode-rune-cua-bundle.zip.sha256
             opencode-rune-cua-source.zip
-          body_path: notes.md
           generate_release_notes: true

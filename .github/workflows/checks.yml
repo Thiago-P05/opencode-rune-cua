@@ -23,14 +23,15 @@ jobs:
       - name: Plugin and MCP protocol
         shell: bash
         run: |
-          node --check init.js
+          for file in app.js init.js overlay.js targets.js mcp/proxy.mjs; do node --check "$file"; done
           node tests/parsers.js
           node tests/events.js
-          node --test tests/proxy.test.mjs tests/settings.test.mjs
+          node --test tests/proxy.test.mjs tests/settings.test.mjs tests/shared.test.mjs tests/install.test.mjs
 
       - name: Rust
         working-directory: native
         run: |
           cargo fmt --check
           cargo clippy --release -- -D warnings
+          cargo test
           cargo build --release
