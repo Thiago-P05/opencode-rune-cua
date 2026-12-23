@@ -546,7 +546,7 @@ module.exports = plugin.defineWindow((ctx) => {
 			size: "small",
 			onPress: () => stopHalo(),
 		});
-		return ui.row({ key: "cua-halo-toolbar", gap: 4 }, [chip, stop]);
+		return ui.row({ key: "cua-halo-toolbar", gap: 4, align: "center" }, [chip, stop]);
 	}
 
 	// Titlebar pill showing the global state in every layout; pressing it toggles the halo.
